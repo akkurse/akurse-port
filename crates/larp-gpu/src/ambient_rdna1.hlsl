@@ -13,6 +13,7 @@
 //   eliminating 4 scattered depth loads in `raise` and 3x buffer reads in `cap_reflect`/`clear_air`.
 
 #define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_ST "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE))"
 
 #ifndef CX
 #define CX 32
@@ -34,6 +35,7 @@
 #endif
 
 #define CELLS (CX * CY)
+#define EXT_IDX (2 * CELLS + 1)
 #define POINTS (PX * PY)
 #define AVG_BASE (POINTS * 3)
 
@@ -260,7 +262,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint gid : SV_GroupIndex) {
 }
 #endif
 
-#if defined(REFLECT) || defined(RAISE) || defined(AIR)
+#if defined(REFLECT) || defined(RAISE) || defined(AIR) || defined(TALLY_EXT)
 // Continuous [0, 1] desaturation weight for extreme RT-off probe/reflection/air
 // chroma garbage (neon magenta/violet/green/cyan/lime). Uses only smoothstep
 // (never hard binary cutoffs, and callers never zero finite luminance) so
@@ -381,8 +383,83 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#if defined(RAISE) || defined(TALLY_EXT)
+float3 unpack(uint v) {
+    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0);
+}
+
+float3 scrub3(float3 v) {
+    return float3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : max(v.x, 0.0),
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : max(v.y, 0.0),
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : max(v.z, 0.0)
+    );
+}
+#endif
+
+#ifdef TALLY_EXT
+RWTexture2D<uint> light : register(u0);
+Texture2D<uint2> stencil : register(t1);
+groupshared uint gs_bins[32];
+
+// Tracks the smoothed median log-luminance of exterior pixels (scene stencil
+// bit 3 `0x08` clear) directly from the title's diffuse probe resolve output.
+// Prevents outdoor shaded ground/walls from being crushed to the dark-room
+// floor when all sunlit surfaces leave the frame (which caused auto-exposure
+// to surge and left characters/dynamic props glowing against black terrain).
+[RootSignature(RS_ST)]
+[numthreads(16, 16, 1)]
+void tally_ext(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    if (gi < 32u) {
+        gs_bins[gi] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (width > 0u && height > 0u) {
+        int2 max_p = int2(width - 1u, height - 1u);
+        int2 p = clamp(int2((float2(tid.xy) + 0.5) * (1.0 / 16.0) * float2(width, height)), int2(0, 0), max_p);
+        float d = depth.Load(int3(p, 0));
+        if (d > 1e-6 && (stencil.Load(int3(p, 0)).g & 8u) == 0u) {
+            float3 w = scrub3(unpack(light[p]));
+            float hi = max(w.r, max(w.g, w.b));
+            if (hi > 1e-5 && probe_garbage_weight(w, hi) <= 0.5) {
+                float lum = max(dot(w, LUMA), 1e-5);
+                uint bin = uint(clamp(int(floor(log2(lum))) + 17, 0, 31));
+                InterlockedAdd(gs_bins[bin], 1u);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        uint total = 0u;
+        [unroll]
+        for (uint b = 0u; b < 32u; b++) {
+            total += gs_bins[b];
+        }
+        if (total >= 4u) {
+            uint acc = 0u;
+            uint med_bin = 16u;
+            for (uint b = 0u; b < 32u; b++) {
+                acc += gs_bins[b];
+                if (acc * 2u >= total) {
+                    med_bin = b;
+                    break;
+                }
+            }
+            float med = exp2(float(med_bin) - 16.5);
+            float4 prev = cells[EXT_IDX];
+            bool has_prev = prev.y > 0.0 && !isnan(prev.x) && !isinf(prev.x) && prev.x > 0.0;
+            float next = has_prev ? exp2(lerp(log2(prev.x), log2(med), 0.35)) : med;
+            cells[EXT_IDX] = float4(next, 1.0, 0.0, 0.0);
+        }
+    }
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+#ifdef USE_STENCIL
+Texture2D<uint2> stencil : register(t1);
+#endif
 
 #if AO_N == 4
 static const float2 BAYER_CS[4] = {
@@ -416,10 +493,6 @@ static const float2 AO_BASE[8] = {
 };
 #endif
 
-float3 unpack(uint v) {
-    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0);
-}
-
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
@@ -433,15 +506,11 @@ uint pack(float3 c) {
     return m.r | (m.g << 9u) | (m.b << 18u) | (uint(e) << 27u);
 }
 
-float3 scrub3(float3 v) {
-    return float3(
-        (isnan(v.x) || isinf(v.x)) ? 0.0 : max(v.x, 0.0),
-        (isnan(v.y) || isinf(v.y)) ? 0.0 : max(v.y, 0.0),
-        (isnan(v.z) || isinf(v.z)) ? 0.0 : max(v.z, 0.0)
-    );
-}
-
+#ifdef USE_STENCIL
+[RootSignature(RS_ST)]
+#else
 [RootSignature(RS)]
+#endif
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
@@ -453,11 +522,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 c = seen_fast(p, max_p, inv_size, proj);
     float3 n = float3(0.0, 0.0, -1.0);
     float open = 1.0;
+    float4 nb_z = 1000.0;
     if (c.z < 180.0) {
         float3 l = seen_fast(p + int2(-1, 0), max_p, inv_size, proj);
         float3 r = seen_fast(p + int2(1, 0), max_p, inv_size, proj);
         float3 u = seen_fast(p + int2(0, -1), max_p, inv_size, proj);
         float3 d = seen_fast(p + int2(0, 1), max_p, inv_size, proj);
+        nb_z = float4(l.z, r.z, u.z, d.z);
         float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
         float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
         n = normalize(cross(dy, dx) + float3(0.0, 0.0, -1e-9));
@@ -531,16 +602,68 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found = max(found, float3(0.025, 0.028, 0.032) * open);
         bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     }
+    float int_w = 1.0;
+    float ext_med = 0.0;
+#ifdef USE_STENCIL
+    {
+        float is_int_c = ((stencil.Load(int3(p, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
+        if (c.z < 180.0) {
+            float inv_cz_s = rcp(max(c.z, 0.1));
+            float sw = 2.0;
+            float ss = 2.0 * is_int_c;
+            if (abs(nb_z.x - c.z) * inv_cz_s < 0.08) {
+                int2 sp = clamp(p + int2(-1, 0), int2(0, 0), max_p);
+                ss += ((stencil.Load(int3(sp, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
+                sw += 1.0;
+            }
+            if (abs(nb_z.y - c.z) * inv_cz_s < 0.08) {
+                int2 sp = clamp(p + int2(1, 0), int2(0, 0), max_p);
+                ss += ((stencil.Load(int3(sp, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
+                sw += 1.0;
+            }
+            if (abs(nb_z.z - c.z) * inv_cz_s < 0.08) {
+                int2 sp = clamp(p + int2(0, -1), int2(0, 0), max_p);
+                ss += ((stencil.Load(int3(sp, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
+                sw += 1.0;
+            }
+            if (abs(nb_z.w - c.z) * inv_cz_s < 0.08) {
+                int2 sp = clamp(p + int2(0, 1), int2(0, 0), max_p);
+                ss += ((stencil.Load(int3(sp, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
+                sw += 1.0;
+            }
+            int_w = ss * rcp(sw);
+        } else {
+            int_w = is_int_c;
+        }
+        float4 ext_raw = cells[EXT_IDX];
+        if (ext_raw.y > 0.0 && !isnan(ext_raw.x) && !isinf(ext_raw.x)) {
+            ext_med = max(ext_raw.x, 0.0);
+        }
+    }
+#endif
     float found_l = max(dot(found, LUMA), 1e-6);
+    float safe_base = lerp(max(found_l, ext_med), found_l, int_w);
     float bad = probe_garbage_weight(was, was_hi);
     if (bad > 0.0) {
         float was_l = dot(was, LUMA);
-        float safe_l = min(was_l, found_l * 1.25);
+        float safe_l = min(was_l, safe_base * 1.25);
         was = lerp(was, float3(safe_l, safe_l, safe_l), bad);
     }
-    float top = max(found_l * bound, 1e-6);
+    float int_top = max(found_l * bound, 1e-6);
+    float ext_mult = most > 0.0 ? max(bound, 4.0) : 0.0;
+    float ext_top = max(max(found_l, ext_med) * ext_mult, 1e-6);
+    float top = lerp(ext_top, int_top, int_w);
     float has = dot(was, LUMA);
-    was *= min(1.0, top * rcp(max(has, 1e-6)));
+    if (has > top && has > 1e-6) {
+        float ratio = has * rcp(top);
+        was *= top * rcp(has);
+        // Smoothly neutralize clipped sky-blue leaks on interior surfaces so
+        // rooms keep warm/neutral bounce without hard binary cutoffs.
+        float excess = smoothstep(1.0, 2.0, ratio);
+        float blue_leak = smoothstep(1.15, 1.8, was.b * rcp(max(was.r, 1e-6)));
+        float3 warm = found * (top * rcp(found_l));
+        was = lerp(was, warm, 0.70 * int_w * excess * blue_leak);
+    }
     uint packed = pack(max(was, found));
     if (packed != raw_was) {
         light[p] = packed;

@@ -106,22 +106,27 @@ fn compile_ambient_rdna1() {
         ("balanced", 48, 28, 112, 64, 3, 4),
         ("high", 64, 36, 160, 90, 5, 8),
     ];
-    let stages = [
-        ("keep", "KEEP", "keep"),
-        ("mean", "KEEP", "mean"),
-        ("place", "PLACE", "place"),
-        ("gather", "GATHER", "gather"),
-        ("raise", "RAISE", "raise"),
-        ("air", "AIR", "clear_air"),
-        ("reflect", "REFLECT", "cap_reflect"),
+    let stages: &[(&str, &[&str], &str)] = &[
+        ("keep", &["KEEP"], "keep"),
+        ("mean", &["KEEP"], "mean"),
+        ("place", &["PLACE"], "place"),
+        ("gather", &["GATHER"], "gather"),
+        ("tally_ext", &["TALLY_EXT"], "tally_ext"),
+        ("raise", &["RAISE"], "raise"),
+        ("raise_st", &["RAISE", "USE_STENCIL"], "raise"),
+        ("air", &["AIR"], "clear_air"),
+        ("reflect", &["REFLECT"], "cap_reflect"),
     ];
     for (preset, cx, cy, px, py, keep_taps, ao_n) in presets {
-        for (stem, define, entry) in stages {
+        for &(stem, defines, entry) in stages {
             let out = out_dir.join(format!("ambient_{preset}_{stem}.dxil"));
-            let run = std::process::Command::new(&dxc)
-                .args(["-nologo", "-T", "cs_6_6", "-E", entry, "-HV", "2021", "-O3", "-Qstrip_debug", "-Qstrip_reflect"])
+            let mut cmd = std::process::Command::new(&dxc);
+            cmd.args(["-nologo", "-T", "cs_6_6", "-E", entry, "-HV", "2021", "-O3", "-Qstrip_debug", "-Qstrip_reflect"]);
+            for def in defines {
+                cmd.arg(format!("-D{def}"));
+            }
+            let run = cmd
                 .args([
-                    format!("-D{define}"),
                     format!("-DCX={cx}"),
                     format!("-DCY={cy}"),
                     format!("-DPX={px}"),
