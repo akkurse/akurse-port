@@ -1,0 +1,617 @@
+use super::*;
+
+pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
+
+// A manual uninstall can leave the backup and INI beside the restored
+// loader. Only read contents when the two nonempty files are the same size.
+pub(super) fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
+    let original = game_dir.join("amd_fidelityfx_loader_xbox_original.dll");
+    let active = game_dir.join("amd_fidelityfx_loader_xbox.dll");
+    let (a, b) = (original.metadata()?, active.metadata()?);
+    if !a.is_file() || !b.is_file() || a.len() == 0 || b.len() == 0 {
+        return Ok(false);
+    }
+    if a.len() != b.len() {
+        return Ok(true);
+    }
+    let (mut original, mut active) = (File::open(original)?, File::open(active)?);
+    let (mut left, mut right) = ([0; 8192], [0; 8192]);
+    let mut remaining = a.len();
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        original.read_exact(&mut left[..n])?;
+        active.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(true);
+        }
+        remaining -= n as u64;
+    }
+    Ok(false)
+}
+
+/// TrueKeys needs WM_INPUT on the game window (#250). Its INI can survive an
+/// uninstall, and the original loader may have been renamed before the replacement
+/// was installed. Require all three files before changing the Play child.
+pub(super) fn apply_truekeys_compat(
+    child: &mut Command,
+    kind: Kind,
+    game_dir: &Path,
+    user_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if kind != Kind::Play || user_value.is_some() || game_dir.as_os_str().is_empty() {
+        return false;
+    }
+    if !game_dir.join("truekeys.ini").is_file() || !different_loaders(game_dir).unwrap_or(false) {
+        return false;
+    }
+    child.env(RAW_MOUSE_THREAD, "0");
+    true
+}
+
+pub(super) const AKURSE_OVERLAY_THEME: &str = "obsidian;bg=#111112;bg-elevated=#18181a;surface=#222225;surface-hover=#2c2c30;border=#2e2e32;border-strong=#48484e;fg=#f0f0f2;fg-muted=#a1a1a8;fg-subtle=#6e6e75;accent=#d4d4d8;ok=#7fa68a;warn=#c7a96f;danger=#c97878";
+
+pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
+    let mut parts = Vec::with_capacity(1 + theme.colors.len());
+    if theme.preset == "akurse" {
+        parts.push(AKURSE_OVERLAY_THEME.to_owned());
+    } else {
+        parts.push(theme.preset.clone());
+    }
+    for (key, value) in &theme.colors {
+        parts.push(format!("{key}={value}"));
+    }
+    parts.join(";")
+}
+
+/// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
+/// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
+/// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
+#[cfg(windows)]
+pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_LOG",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MNK_BINDINGS",
+    "LARP_OVERLAY_THEME",
+    "LARP_XESS_FG",
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_OWNED",
+    "LARP_RT",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PERF_OVERLAY",
+    "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_GAME_LANGUAGE",
+    "LARP_ULTRAWIDE",
+    "LARP_MODS_DIR",
+    "LARP_NO_TEARING",
+    "LARP_VSYNC",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_MIP_BIAS",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_SOFT_RT",
+    "LARP_SOFT_RT_MISS",
+    "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL",
+    "LARP_HOST_FLOAT",
+    "LARP_PIXEL_WAVE_SKIP",
+    "LARP_WATER_TAPS",
+    "LARP_RDNA1_AMBIENT",
+    "LARP_RDNA1_AMBIENT_QUALITY",
+    "LARP_RDNA1_AMBIENT_SHADE",
+    "LARP_RDNA1_AMBIENT_REFLECT",
+    "LARP_RDNA1_AMBIENT_ALPHA",
+    "LARP_CARD_OVER_MOST",
+    "LARP_SOFT_RT_NO_MEMORY",
+    "LARP_ALIAS_OWN",
+    "LARP_UI_1080P",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_STRIPED_SWEEP",
+    "LARP_SUBRENDER_FAST_POP",
+    "LARP_DYN_LOD",
+    "LARP_STREAM_KEEP_SMALL",
+    "LARP_EVEN_PACE",
+    "LARP_SHADOW_DEMOTE_UPLOADED_L0",
+    "LARP_ALLOCATOR_RESETS",
+    "LARP_THIN_THREADS",
+    "LARP_COPY_SINGLE_DRAIN",
+    "LARP_BUFOBJ_DIRTY",
+    "LARP_DISABLE_D3D_BG_WORK",
+];
+
+/// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
+/// so a value from an earlier run or the launcher's own environment cannot leak into this one.
+/// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
+#[cfg(windows)]
+pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
+    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+        || SETTINGS
+            .iter()
+            .filter_map(|def| def.env)
+            .any(|key| key.eq_ignore_ascii_case(upper_name))
+}
+
+pub(super) const NATIVE_MODS_OVERRIDE: &str = "LARP_NO_MODS";
+
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    prepare_command_for_adapter(config, root, kind, std::env::var_os("LARP_WARP").as_deref())
+}
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command_for_adapter(
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+) -> Result<Command> {
+    build(&LaunchContext, config, root, kind, warp, true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dry_check(mut config: Config) -> Result<String> {
+    config.validate()?;
+    let ctx = LaunchContext::new(&mut config, Kind::Play)?;
+    configure_for_vendor(&mut config, Kind::Play, crate::hardware::detect().vendor_id)?;
+    let root = config.paths.larp_exe.parent().unwrap();
+    let child = build(
+        &ctx,
+        &config,
+        root,
+        Kind::Play,
+        ctx.inherited("LARP_WARP"),
+        false,
+    )?;
+    ctx.preflight(&child, true)
+}
+
+pub(super) fn build(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+    write: bool,
+) -> Result<Command> {
+    let paths = &config.paths;
+    config::validate_runner_target(&paths.larp_exe)?;
+    if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
+        anyhow::bail!(reason);
+    }
+    let mut child = ctx.child(config, root, kind);
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if kind == Kind::Profile {
+        return Ok(child);
+    }
+
+    #[cfg(windows)]
+    config::validate_path("gameDir", &paths.game_dir)?;
+    config::validate_path("cacheDir", &paths.cache_dir)?;
+    config::validate_path("shaderReplace", &paths.shader_replace)?;
+
+    // Both run and prepare-shaders open this subdirectory. A valid cache
+    // root can still contain a file or an inaccessible folder named shaders.
+    let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
+    if write {
+        fs::create_dir_all(&shaders).with_context(|| {
+            format!("Creating the shader cache directory: {}", shaders.display())
+        })?;
+    }
+    child
+        .env("LARP_GAME_DIR", &paths.game_dir)
+        .env("LARP_CACHE_DIR", &paths.cache_dir);
+    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
+    let Some(dir) = shader_replace else {
+        #[cfg(target_os = "linux")]
+        anyhow::bail!(
+            "Missing shader-replace folder. Extract the complete Linux archive or fix Shader Replacements in Settings."
+        );
+        #[cfg(windows)]
+        anyhow::bail!(
+            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full akurse-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            root.join("shader-replace").display()
+        );
+    };
+    child.env("LARP_SHADER_REPLACE", dir);
+    let launch = &config.launch;
+    // AURA (GTX 16xx / DXR 1.0): set shader-translation switches before `Kind::Shaders`
+    // returns so offline shader preparation matches Play's cache keys.
+    match launch.aura_ray_tracing.as_str() {
+        "full" => {
+            child.env("LARP_SOFT_RT", "1");
+            child.env("LARP_SOFT_RT_MISS", "1");
+        }
+        "off" => {}
+        _ => {
+            child.env("LARP_SOFT_RT_MISS", "1");
+        }
+    }
+    if launch.aura_primary_gather_neutral {
+        child.env("LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL", "1");
+    }
+    if launch.aura_fast_shaders {
+        child
+            .env("LARP_HOST_FLOAT", "1")
+            .env("LARP_PIXEL_WAVE_SKIP", "1")
+            .env("LARP_WATER_TAPS", "1");
+    }
+    if kind == Kind::Shaders {
+        // Match the screen effects selected during play without requiring a writable profile.
+        if paths.data_dir.is_absolute() {
+            child.env("LARP_DATA_DIR", &paths.data_dir);
+        }
+        // shader_cache::pipeline_host bypasses the offline hardware host for WARP.
+        // Keep software validation independent of gameplay's plugin settings.
+        if (!crate::platform::WRAPPED && launch.prepare_mode != "balanced")
+            || warp.is_some_and(|v| v == "1")
+        {
+            return Ok(child);
+        }
+    } else {
+        // A moved game folder can leave a stale, automatically saved path (#311).
+        // Only a missing file should fall back. Keep reporting invalid or inaccessible paths.
+        let saved_bindings = !paths.bindings.as_os_str().is_empty()
+            && paths
+                .bindings
+                .try_exists()
+                .context("Checking the key bindings file (Settings -> Keybinds)")?;
+        if saved_bindings {
+            config::validate_path("bindings", &paths.bindings)
+                .context("Key bindings file (Settings -> Keybinds)")?;
+        }
+        let data = config::data_dir(&paths.data_dir)?;
+        child.env("LARP_DATA_DIR", data);
+        let bindings_file = if saved_bindings {
+            Some(paths.bindings.clone())
+        } else if ctx.inherited("LARP_MNK_BINDINGS").is_some() {
+            None
+        } else if !write {
+            Some(crate::bindings::resolve_path(
+                Path::new(""),
+                &paths.game_dir,
+                &paths.data_dir,
+                root,
+            ))
+        } else {
+            // A stale saved path falls back just like an unset one (#311).
+            crate::bindings::write_resolved(
+                Path::new(""),
+                &paths.game_dir,
+                &paths.data_dir,
+                root,
+                None,
+                |file| {
+                    if !file.is_file()
+                        && let Err(err) = crate::bindings::create_defaults(file)
+                    {
+                        // A simultaneous editor save may have created it first.
+                        if !file.is_file() {
+                            return Err(err);
+                        }
+                    }
+                    Ok(file.to_owned())
+                },
+            )
+            .ok()
+        };
+        if let Some(bindings) = bindings_file {
+            child.env("LARP_MNK_BINDINGS", bindings);
+        }
+        child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+    }
+
+    // Balanced looks up Play's warm manifest before checking previously drawn shaders.
+    // It hashes these environment values, including explicit defaults like LARP_RT.
+    // The offline host skips presentation plugins and the title's mod loader.
+    let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
+        .unwrap_or_else(|| root.join("dlss"));
+    let fsr_dir = resolve_runtime_dir(
+        root,
+        &paths.game_dir,
+        "fsr",
+        "amd_fidelityfx_loader_dx12.dll",
+    )
+    .unwrap_or_else(|| root.join("fsr"));
+    let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
+        .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
+        .unwrap_or_else(|| root.join("xess"));
+    let streamline_dir =
+        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    child
+        .env(
+            "LARP_DLSS_PATH",
+            ctx.inherited("LARP_DLSS_PATH")
+                .unwrap_or(dlss_dir.as_os_str()),
+        )
+        .env(
+            "LARP_FSR_PATH",
+            ctx.inherited("LARP_FSR_PATH")
+                .unwrap_or(fsr_dir.as_os_str()),
+        )
+        .env(
+            "LARP_XESS_PATH",
+            ctx.inherited("LARP_XESS_PATH")
+                .unwrap_or(xess_dir.as_os_str()),
+        );
+    if let Some(ref dir) = streamline_dir {
+        child.env(
+            "LARP_STREAMLINE_DIR",
+            ctx.inherited("LARP_STREAMLINE_DIR")
+                .unwrap_or(dir.as_os_str()),
+        );
+    }
+    let saved_settings = if paths.data_dir.is_absolute() {
+        settings::load(&paths.data_dir).unwrap_or_default()
+    } else {
+        Values::new()
+    };
+    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
+    {
+        match ctx
+            .inherited("LARP_FRAME_GENERATION")
+            .and_then(|s| s.to_str())
+            .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
+        {
+            Some("2x") => Some("2"),
+            Some("3x") => Some("3"),
+            Some("4x") => Some("4"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(mult) = xess_fg_mult {
+        if kind == Kind::Play {
+            child.env("LARP_XESS_FG", mult);
+        }
+    } else {
+        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+            Ok(Some(mfg)) => {
+                child.env("LARP_MFG_UNLOCKER", mfg);
+                if write && kind == Kind::Play {
+                    mark_mfg_menu_seen(root);
+                }
+            }
+            // A stale optional DLL path must not block offline preparation.
+            Err(error) if kind == Kind::Play => return Err(error),
+            _ => {}
+        }
+    }
+    if launch.resolution != DEFAULT {
+        let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
+        child.env(resolution.env.unwrap(), &launch.resolution);
+    }
+    if launch.dlss_int8 != "off" {
+        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
+            .unwrap_or_else(|| root.join("dlss-int8"));
+        child
+            .env("LARP_DLSS_INT8", &launch.dlss_int8)
+            .env("LARP_DLSS_INT8_DIR", dir);
+    }
+    child
+        .env("LARP_RT", "hardware")
+        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    // Optional mods never block shader preparation or Play. A missing
+    // custom folder is reported in Mods and can be cleared there.
+    if kind == Kind::Play || !crate::platform::WRAPPED {
+        if launch.disable_native_mods {
+            child.env(NATIVE_MODS_OVERRIDE, "1");
+        } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
+            child.env("LARP_MODS_DIR", dir);
+        }
+    }
+    if let Some(bias) = launch.mip_bias {
+        child.env("LARP_MIP_BIAS", bias.to_string());
+    }
+    // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
+    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
+    // is a diagnostic override and still reaches the game with this off.
+    if launch.gpu_crash_diagnostics {
+        child.env("LARP_D3D12_DRED", "1");
+    }
+    // Auto inherits both overrides, including a disabled HID reader. Native
+    // wins over SDL in the runtime, so reset that preference when requesting
+    // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.
+    match launch.ds_input {
+        PlayStationInput::Auto => {}
+        PlayStationInput::Native => {
+            child
+                .env("LARP_DUALSENSE", "native")
+                .env("LARP_DS_SDL", "0");
+        }
+        PlayStationInput::Sdl => {
+            child.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1");
+        }
+    }
+    if !crate::platform::WRAPPED && kind == Kind::Shaders {
+        return Ok(child);
+    }
+
+    if launch.dlss_preset != DEFAULT {
+        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
+    }
+    let owned = [
+        (launch.ultimate_edition, "9PN4LLBR8RCH"),
+        (launch.vice_city_pack, "9PLVSSH8849X"),
+    ]
+    .into_iter()
+    .filter_map(|(owned, id)| owned.then_some(id))
+    .collect::<Vec<_>>();
+    if !owned.is_empty() {
+        child.env("LARP_OWNED", owned.join(","));
+    }
+
+    if launch.subrender_workers == 0 {
+        child.env_remove("LARP_SUBRENDER_WORKERS");
+    } else {
+        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
+    child
+        .env(
+            "LARP_LAZY_PIPELINES",
+            if launch.lazy_pipelines { "1" } else { "0" },
+        )
+        .env(
+            "LARP_PERF_OVERLAY",
+            if launch.perf_overlay { "1" } else { "0" },
+        );
+    if launch.hide_pipeline_banner {
+        child.env("LARP_HIDE_PIPELINE_BANNER", "1");
+    }
+    if !launch.game_language.is_empty() && launch.game_language != "auto" {
+        child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if !launch.allow_tearing {
+        child.env("LARP_NO_TEARING", "1");
+    }
+    if launch.vsync {
+        child.env("LARP_VSYNC", "1");
+    }
+    if !launch.async_compute {
+        child.env("LARP_ASYNC_COMPUTE", "0");
+    }
+    if launch.weather_fix {
+        child.env("LARP_WEATHER_FIX", "1");
+    }
+    if kind == Kind::Play && launch.rain_fix {
+        child.env("LARP_RAIN_FIX", "1");
+    } else {
+        child.env_remove("LARP_RAIN_FIX");
+    }
+    // DualSense: left unset when on, so they turn on only while a PlayStation
+    // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
+    if !launch.ds_triggers {
+        child.env("LARP_DS_TRIGGERS", "0");
+    }
+    if !launch.ds_haptics {
+        child.env("LARP_DS_HAPTICS", "0");
+    }
+    if matches!(
+        launch.ds_trigger_strength.as_str(),
+        "strong" | "medium" | "weak" | "off"
+    ) {
+        child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
+    }
+    if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
+        child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
+    if let Some(mb) = launch.kept_mips_mb {
+        child.env("LARP_KEPT_MIPS_MB", mb.to_string());
+    }
+    if let Some(cap) = launch.dstorage_cache_gb {
+        child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    // AURA (GTX 16xx): interior ambient lighting (alpha cap kept at 1.0 so smoke/particles
+    // do not glow indoors), small-category stream protection, optional dynamic LOD and even pace.
+    if launch.aura_interior_light {
+        let quality = match launch.aura_ambient_quality.as_str() {
+            "balanced" => "balanced",
+            "high" => "high",
+            _ => "fast",
+        };
+        child
+            .env("LARP_RDNA1_AMBIENT", "1.25")
+            .env("LARP_RDNA1_AMBIENT_QUALITY", quality)
+            .env("LARP_RDNA1_AMBIENT_SHADE", "0.50,0.45")
+            .env("LARP_RDNA1_AMBIENT_REFLECT", "0.75")
+            .env("LARP_RDNA1_AMBIENT_ALPHA", "1.0");
+    }
+    if launch.aura_keep_small {
+        child.env("LARP_STREAM_KEEP_SMALL", "64");
+    }
+    if launch.aura_vram_guard {
+        child
+            .env("LARP_CARD_OVER_MOST", "3")
+            .env("LARP_SOFT_RT_NO_MEMORY", "1")
+            // Explicitly empty disables R11G11B10 isolation (`own = []`) in `poolheap::AliasPolicy`.
+            .env("LARP_ALIAS_OWN", "")
+            .env("LARP_SHADOW_DEMOTE_UPLOADED_L0", "1")
+            .env("LARP_ALLOCATOR_RESETS", "0")
+            // Keep stock 3840x2160 UI plane: RAGE 9 pause menu and HUD are laid
+            // out for 4K, so LARP_UI_1080P=1 scales them ~2x and clips edges
+            // for only ~74 MB VRAM saved (plenty of headroom now).
+            .env_remove("LARP_UI_1080P");
+    } else {
+        child
+            .env_remove("LARP_SOFT_RT_NO_MEMORY")
+            .env_remove("LARP_ALIAS_OWN")
+            .env_remove("LARP_UI_1080P")
+            .env_remove("LARP_SHADOW_DEMOTE_UPLOADED_L0")
+            .env_remove("LARP_ALLOCATOR_RESETS");
+    }
+    if launch.aura_low_overhead {
+        child
+            .env("LARP_SUBMIT_AHEAD", "1")
+            .env("LARP_STRIPED_SWEEP", "1")
+            .env("LARP_SUBRENDER_FAST_POP", "1")
+            .env("LARP_COPY_SINGLE_DRAIN", "1")
+            .env("LARP_BUFOBJ_DIRTY", "1")
+            .env("LARP_DISABLE_D3D_BG_WORK", "1")
+            .env("VODKA_SCOPED_BARRIERS", "1")
+            .env("VODKA_BATCH_DETILE", "1")
+            .env("VODKA_TPAGE_CURSOR", "1")
+            .env("VODKA_BARRIER_COALESCE_V2", "1")
+            .env("VODKA_HANDOFF_FAST_WAIT", "1")
+            .env("VODKA_DSTORAGE_FAST_WAIT", "1");
+        if launch.subrender_workers == 0 {
+            child.env("LARP_THIN_THREADS", "4");
+        } else {
+            child.env_remove("LARP_THIN_THREADS");
+        }
+    } else {
+        child
+            .env_remove("LARP_THIN_THREADS")
+            .env_remove("LARP_COPY_SINGLE_DRAIN")
+            .env_remove("LARP_BUFOBJ_DIRTY")
+            .env_remove("LARP_DISABLE_D3D_BG_WORK")
+            .env_remove("VODKA_SCOPED_BARRIERS")
+            .env_remove("VODKA_BATCH_DETILE")
+            .env_remove("VODKA_TPAGE_CURSOR")
+            .env_remove("VODKA_BARRIER_COALESCE_V2")
+            .env_remove("VODKA_HANDOFF_FAST_WAIT")
+            .env_remove("VODKA_DSTORAGE_FAST_WAIT");
+    }
+    if launch.aura_auto_detail {
+        child.env("LARP_DYN_LOD", "22,28,0.6,1.0");
+    }
+    if launch.aura_even_pace {
+        child.env("LARP_EVEN_PACE", "1");
+    }
+
+    if kind == Kind::Shaders {
+        return Ok(child);
+    }
+    ctx.play(&mut child, config);
+    child.args(["--console", &launch.console]);
+    for (flag, value) in [
+        ("--stream-budget", launch.stream_budget),
+        ("--card-budget", launch.card_budget),
+    ] {
+        if let Some(value) = value {
+            child.arg(flag).arg(value.to_string());
+        }
+    }
+    child.arg("--");
+    if launch.skip_intro {
+        child.arg("-skipToIIS");
+    }
+    Ok(child)
+}

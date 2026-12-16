@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & checksums
+    url: https://github.com/akkurse/akurse-port/releases
+    about: Download official AKURSE builds and SHA256SUMS.txt.
+  - name: Setup guide
+    url: https://github.com/akkurse/akurse-port/blob/main/README.md
+    about: Requirements, installation steps, and SHA-256 verification.
