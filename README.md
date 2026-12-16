@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-a855f7.svg?style=flat-square" alt="GPL-3.0-or-later"></a>
-  <a href="https://github.com/akkurse/akurse-port/releases"><img src="https://img.shields.io/github/v/release/akkurse/akurse-port?style=flat-square&color=ec4899" alt="Latest Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-171426.svg?style=flat-square" alt="Windows x64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-52525b.svg?style=flat-square" alt="GPL-3.0-or-later"></a>
+  <a href="https://github.com/akkurse/akurse-port/releases"><img src="https://img.shields.io/github/v/release/akkurse/akurse-port?style=flat-square&color=3f3f46" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-27272a.svg?style=flat-square" alt="Windows x64">
 </p>
 
 ---
