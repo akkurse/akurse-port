@@ -116,6 +116,7 @@ fn compile_ambient_rdna1() {
         ("raise_st", &["RAISE", "USE_STENCIL"], "raise"),
         ("air", &["AIR"], "clear_air"),
         ("reflect", &["REFLECT"], "cap_reflect"),
+        ("sample_sky", &["SAMPLE_SKY"], "sample_sky"),
     ];
     for (preset, cx, cy, px, py, keep_taps, ao_n) in presets {
         for &(stem, defines, entry) in stages {

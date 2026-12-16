@@ -111,12 +111,85 @@ pub(crate) const STENCIL: (usize, u64) = (0, 464);
 pub(crate) const RADIANCE: (usize, u64) = (1, 16);
 pub(crate) const AIR: (usize, u64) = (1, 32);
 pub(crate) const REFLECT: (usize, u64) = (1, 104);
+/// Sky probe cube SRV (`R9G9B9E5_SHAREDEXP`, 6 slices) in `CS_RayMiss`.
+pub(crate) const SKY_PROBE: (usize, u64) = (0, 832);
 /// Where `CS_SpatialFilterAlpha` writes its volume (R11G11B10_FLOAT, 32x16x64).
 pub(crate) const ALPHA: (usize, u64) = (1, 24);
 
+fn srv_to_words(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> [u32; 10] {
+    let mut words = [0u32; 10];
+    let n = std::mem::size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>().min(40);
+    // SAFETY: plain D3D12 POD descriptor copied into ten dwords.
+    unsafe { std::ptr::copy_nonoverlapping(std::ptr::from_ref(desc).cast::<u8>(), words.as_mut_ptr().cast::<u8>(), n) };
+    words
+}
+
 /// Whether a title SRV description targets a stencil plane rather than depth.
+/// Note: in `D3D12_SHADER_RESOURCE_VIEW_DESC`, `Anonymous` is 8-byte aligned
+/// (4-byte pad at word 3), so `Texture2D.MipLevels` is word 5 and `PlaneSlice`
+/// is word 6.
 pub(crate) fn is_stencil_srv_desc(words: &[u32; 10]) -> bool {
-    matches!(crate::resource::pc_format(words[0]), 22 | 47) || (words[1] == 4 && words[5] == 1)
+    if matches!(crate::resource::pc_format(words[0]), 22 | 47) {
+        return true;
+    }
+    // SAFETY: 40-byte POD buffer laid out as `D3D12_SHADER_RESOURCE_VIEW_DESC`.
+    let desc = unsafe { std::ptr::from_ref(words).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
+    if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+        // SAFETY: `ViewDimension` checked as `TEXTURE2D`.
+        return unsafe { desc.Anonymous.Texture2D.PlaneSlice == 1 };
+    }
+    false
+}
+
+/// Synthesizes a single-mip plane-0 depth SRV for a depth/depth-stencil resource format.
+pub(crate) fn depth_srv_words(res_fmt: i32) -> Option<[u32; 10]> {
+    let view_fmt = match res_fmt {
+        19 | 20 => 21,      // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT -> R32_FLOAT_X8X24_TYPELESS
+        44 | 45 => 46,      // R24G8_TYPELESS / D24_UNORM_S8_UINT -> R24_UNORM_X8_TYPELESS
+        39 | 40 | 41 => 41, // R32_TYPELESS / D32_FLOAT / R32_FLOAT -> R32_FLOAT
+        53 | 55 | 56 => 56, // R16_TYPELESS / D16_UNORM / R16_UNORM -> R16_UNORM
+        _ => return None,
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(view_fmt),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+        },
+    };
+    Some(srv_to_words(&desc))
+}
+
+/// Synthesizes a single-mip plane-1 uint2 stencil SRV for a dual-plane depth-stencil format.
+pub(crate) fn stencil_srv_words(res_fmt: i32) -> Option<[u32; 10]> {
+    let view_fmt = match res_fmt {
+        19 | 20 => 22, // X32_TYPELESS_G8X24_UINT
+        44 | 45 => 47, // X24_TYPELESS_G8_UINT
+        _ => return None,
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(view_fmt),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 1, ResourceMinLODClamp: 0.0 },
+        },
+    };
+    Some(srv_to_words(&desc))
+}
+
+/// Synthesizes a single-mip `TextureCube` SRV for an `R9G9B9E5_SHAREDEXP` (67) sky probe.
+pub(crate) fn cube_srv_words(res_fmt: i32) -> [u32; 10] {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(res_fmt),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: 1, ResourceMinLODClamp: 0.0 },
+        },
+    };
+    srv_to_words(&desc)
 }
 
 /// Whether a texture resource format can back a float depth SRV.
@@ -205,6 +278,19 @@ fn most() -> f32 {
     *SET.get_or_init(|| parse_most(std::env::var("LARP_RDNA1_AMBIENT_MOST").ok().as_deref()))
 }
 
+fn parse_sky(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.35)
+}
+
+/// Exterior shaded diffuse sky-probe floor scale (`LARP_RDNA1_AMBIENT_SKY`,
+/// default `0.35`, `0` disables). Multiplies the smoothed pre-exposed sky probe
+/// cubemap mean (`SKY_PROBE`) on pixels where the scene stencil interior bit is
+/// clear so shaded terrain/walls stay matched to sky-lit dynamic characters.
+fn sky() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_sky(std::env::var("LARP_RDNA1_AMBIENT_SKY").ok().as_deref()))
+}
+
 /// Clock-based settling so lighting adapts smoothly regardless of FPS
 /// (750 ms tau, rate-limited in log-luminance space without instant snaps).
 fn frame_ms(role: Role) -> f32 {
@@ -269,8 +355,9 @@ impl Grid {
     }
     const fn cell_bytes(self) -> u64 {
         // `[0..CELLS)` radiance, `[CELLS]` room mean, `[CELLS+1..2*CELLS]` positions,
-        // `[2*CELLS+1]` (`EXT_IDX`) smoothed exterior median luminance.
-        (2 * self.cells() + 2) * 16
+        // `[2*CELLS+1]` (`EXT_IDX`) smoothed exterior median luminance,
+        // `[2*CELLS+2]` (`SKY_IDX`) smoothed pre-exposed sky probe cubemap mean.
+        (2 * self.cells() + 3) * 16
     }
     const fn point_bytes(self) -> u64 {
         // 3 directional SH float4s + 1 compact float4(light.rgb, linear_z) per probe.
@@ -319,6 +406,7 @@ impl Quality {
                     raise_st: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_raise_st.dxil")),
                     air: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_air.dxil")),
                     reflect: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_reflect.dxil")),
+                    sample_sky: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_sample_sky.dxil")),
                 }
             };
         }
@@ -340,6 +428,7 @@ struct StageBytecode {
     raise_st: &'static [u8],
     air: &'static [u8],
     reflect: &'static [u8],
+    sample_sky: &'static [u8],
 }
 
 struct Pass {
@@ -347,6 +436,7 @@ struct Pass {
     quality: Quality,
     root: ID3D12RootSignature,
     root_st: ID3D12RootSignature,
+    root_sky: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
@@ -356,6 +446,7 @@ struct Pass {
     raise_st: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    sample_sky: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -373,6 +464,7 @@ fn make() -> windows::core::Result<Pass> {
     // SAFETY: root signatures are embedded in the DXC-compiled shader blobs.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bc.keep)? };
     let root_st: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bc.tally_ext)? };
+    let root_sky: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bc.sample_sky)? };
     let pipeline = |rs: &ID3D12RootSignature, code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
@@ -393,6 +485,7 @@ fn make() -> windows::core::Result<Pass> {
     let raise_st = pipeline(&root_st, bc.raise_st)?;
     let air = pipeline(&root, bc.air)?;
     let reflect = pipeline(&root, bc.reflect)?;
+    let sample_sky = pipeline(&root_sky, bc.sample_sky)?;
     let cells = h.uav_buffer(crate::hostmem::Pool::Copies, grid.cell_bytes()).ok_or_else(windows::core::Error::empty)?;
     let points = h.uav_buffer(crate::hostmem::Pool::Copies, grid.point_bytes()).ok_or_else(windows::core::Error::empty)?;
     Ok(Pass {
@@ -400,6 +493,7 @@ fn make() -> windows::core::Result<Pass> {
         quality: q,
         root,
         root_st,
+        root_sky,
         keep,
         mean,
         place,
@@ -409,6 +503,7 @@ fn make() -> windows::core::Result<Pass> {
         raise_st,
         air,
         reflect,
+        sample_sky,
         cells,
         points,
     })
@@ -471,17 +566,22 @@ fn dispatch_dims(role: Role, grid: Grid, width: u32, height: u32, slices: u32) -
 
 static KEPT: AtomicBool = AtomicBool::new(false);
 static GATHERED: AtomicBool = AtomicBool::new(false);
+static SKY_SAMPLED: AtomicBool = AtomicBool::new(false);
+static LAST_SKY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    pub(crate) sky_probe: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
     pub(crate) img_fmt: i32,
     pub(crate) depth_fmt: i32,
     pub(crate) depth_slot: (usize, u64),
     pub(crate) stencil_fmt: i32,
+    pub(crate) sky_probe_fmt: i32,
+    pub(crate) sky_probe_slot: (usize, u64),
 }
 
 /// Half-rate cadence for the temporally smoothed probe update (`keep` + `mean`
@@ -492,15 +592,16 @@ fn should_refresh(kept: bool, gathered: bool, frame: u64) -> bool {
     !kept || !gathered || (frame & 1) == 0
 }
 
-/// Whether [`after`] reads and/or writes `Pass::{cells,points}` for `(role, constant, refresh)`.
-fn buffer_access(role: Role, constant: f32, refresh: bool) -> (bool, bool) {
+/// Whether [`after`] reads and/or writes `Pass::{cells,points}` for `(role, constant, refresh, sample_sky)`.
+fn buffer_access(role: Role, constant: f32, refresh: bool, will_sample_sky: bool) -> (bool, bool) {
     match role {
         Role::Radiance => (true, refresh),
         // Dynamic refresh runs `place` + `gather` (writing `cells`/`points`) then `raise`;
         // constant mode and skipped half-rate frames only run `raise`, which still loads
         // `cells[CELLS]` unconditionally.
         Role::Resolve { .. } => (true, constant == 0.0 && refresh),
-        Role::Air | Role::Alpha | Role::Reflect => (true, false),
+        Role::Air | Role::Alpha => (true, false),
+        Role::Reflect => (true, will_sample_sky),
     }
 }
 
@@ -518,13 +619,25 @@ fn role_ready(
     air_m: f32,
     alpha_m: f32,
     reflect_m: f32,
+    will_sample_sky: bool,
 ) -> bool {
     match role {
         Role::Radiance => constant == 0.0 && refresh,
         Role::Air => kept && gathered && constant == 0.0 && air_m > 0.0,
         Role::Alpha => kept && gathered && constant == 0.0 && alpha_m > 0.0,
-        Role::Reflect => kept && gathered && constant == 0.0 && reflect_m > 0.0,
+        Role::Reflect => constant == 0.0 && ((kept && gathered && reflect_m > 0.0) || will_sample_sky),
         Role::Resolve { .. } => true,
+    }
+}
+
+fn said_bit(role: Role, gathered: bool, has_sky: bool) -> u32 {
+    match role {
+        Role::Radiance => 1 << 0,
+        Role::Resolve { cb: false } => if gathered { 1 << 2 } else { 1 << 1 },
+        Role::Resolve { cb: true } => if gathered { 1 << 4 } else { 1 << 3 },
+        Role::Air => 1 << 5,
+        Role::Alpha => 1 << 6,
+        Role::Reflect => if has_sky { 1 << 8 } else { 1 << 7 },
     }
 }
 
@@ -537,8 +650,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let kept = KEPT.load(Ordering::Acquire);
     let gathered = GATHERED.load(Ordering::Acquire);
-    let refresh = should_refresh(kept, gathered, crate::frame::current());
-    if !role_ready(role, constant, kept, gathered, refresh, air(), alpha(), reflect()) {
+    let frame = crate::frame::current();
+    let refresh = should_refresh(kept, gathered, frame);
+    let sky_m = sky();
+    let want_sky = role == Role::Reflect
+        && constant == 0.0
+        && sky_m > 0.0
+        && views.sky_probe.is_some()
+        && (!SKY_SAMPLED.load(Ordering::Acquire) || (refresh && LAST_SKY_FRAME.load(Ordering::Relaxed) != frame));
+    let reflect_m = reflect();
+    if !role_ready(role, constant, kept, gathered, refresh, air(), alpha(), reflect_m, want_sky) {
+        return false;
+    }
+    let will_sample_sky = want_sky && LAST_SKY_FRAME.swap(frame, Ordering::Relaxed) != frame;
+    let will_cap_reflect = role == Role::Reflect && kept && gathered && constant == 0.0 && reflect_m > 0.0;
+    if role == Role::Reflect && !will_sample_sky && !will_cap_reflect {
         return false;
     }
     // If Radiance hasn't populated cells yet, fall back to depth-shaded ambient + upper spike clamp
@@ -546,8 +672,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if matches!(role, Role::Resolve { .. }) && constant == 0.0 && !kept {
         constant = 0.09;
     }
-    static SAID: AtomicU32 = AtomicU32::new(0);
-    if SAID.load(Ordering::Relaxed) < 8 && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+    static SAID_MASK: AtomicU32 = AtomicU32::new(0);
+    let bit = said_bit(role, gathered, views.sky_probe.is_some());
+    if (SAID_MASK.load(Ordering::Relaxed) & bit) == 0 && (SAID_MASK.fetch_or(bit, Ordering::Relaxed) & bit) == 0 {
         tracing::warn!(
             ?role,
             quality = ?pass.quality,
@@ -559,19 +686,23 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             kept,
             gathered,
             air = air(),
-            reflect = reflect(),
+            reflect = reflect_m,
             most = most(),
+            sky = sky_m,
             img_fmt = views.img_fmt,
             depth_fmt = views.depth_fmt,
             depth_slot = ?views.depth_slot,
             has_stencil = views.stencil.is_some(),
             stencil_fmt = views.stencil_fmt,
+            has_sky_probe = views.sky_probe.is_some(),
+            sky_probe_fmt = views.sky_probe_fmt,
+            sky_probe_slot = ?views.sky_probe_slot,
             "RDNA1 dynamic GI active"
         );
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let (reads, writes) = buffer_access(role, constant, refresh);
+    let (reads, writes) = buffer_access(role, constant, refresh, will_sample_sky);
     if reads {
         list.note_ambient_read();
     }
@@ -581,6 +712,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let [strength, radius] = shade();
     let dt_ms = frame_ms(role);
     let cpp_role = role;
+    let aux_mult = match role {
+        Role::Alpha => alpha(),
+        Role::Resolve { .. } => sky_m,
+        _ => air(),
+    };
     let words = pack_constants(
         cpp_role,
         level,
@@ -590,8 +726,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         views.size[0],
         views.size[1],
         dt_ms,
-        if role == Role::Alpha { alpha() } else { air() },
-        reflect(),
+        aux_mult,
+        reflect_m,
         most(),
     );
     let (dx, dy, dz) = dispatch_dims(cpp_role, pass.grid, views.size[0], views.size[1], views.slices);
@@ -630,10 +766,30 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 crate::barriers::compute_uav_global(list);
             }
             Role::Reflect => {
-                crate::barriers::compute_uav_global(list);
-                l.SetPipelineState(&pass.reflect);
-                l.Dispatch(dx, dy, dz);
-                crate::barriers::compute_uav_global(list);
+                if will_sample_sky && let Some(sky_h) = views.sky_probe {
+                    crate::barriers::compute_uav_buffers(list, &[&pass.cells]);
+                    l.SetComputeRootSignature(&pass.root_sky);
+                    l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(1, sky_h);
+                    l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+                    l.SetPipelineState(&pass.sample_sky);
+                    l.Dispatch(1, 1, 1);
+                    crate::barriers::compute_uav_buffers(list, &[&pass.cells]);
+                    SKY_SAMPLED.store(true, Ordering::Release);
+                    if will_cap_reflect {
+                        l.SetComputeRootSignature(&pass.root);
+                        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+                        l.SetComputeRootDescriptorTable(2, views.image);
+                        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    }
+                }
+                if will_cap_reflect {
+                    crate::barriers::compute_uav_global(list);
+                    l.SetPipelineState(&pass.reflect);
+                    l.Dispatch(dx, dy, dz);
+                    crate::barriers::compute_uav_global(list);
+                }
             }
             Role::Resolve { .. } => {
                 if constant == 0.0 && refresh {
@@ -797,6 +953,7 @@ mod tests {
                 ("raise_st", bc.raise_st),
                 ("air", bc.air),
                 ("reflect", bc.reflect),
+                ("sample_sky", bc.sample_sky),
             ] {
                 assert!(blob.len() >= 32, "{q:?}/{name} too short: {}", blob.len());
                 assert_eq!(&blob[..4], b"DXBC", "{q:?}/{name} missing DXBC header");
@@ -812,19 +969,28 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 27);
+        assert_eq!(count, 30);
     }
 
     #[test]
     fn distinguishes_depth_and_stencil_views() {
-        let mut depth_srv = [0u32; 10];
-        depth_srv[0] = 21; // R32_FLOAT_X8X24_TYPELESS
-        depth_srv[1] = 4; // TEXTURE2D
+        assert_eq!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+
+        // Single-mip plane-0 depth SRV (MipLevels=1 at word 5, PlaneSlice=0 at word 6)
+        // must NOT be misclassified as stencil.
+        let depth_srv = depth_srv_words(19).unwrap();
+        assert_eq!(depth_srv[0], 21);
+        assert_eq!(depth_srv[5], 1);
+        assert_eq!(depth_srv[6], 0);
         assert!(!is_stencil_srv_desc(&depth_srv));
 
-        let mut stencil_srv = [0u32; 10];
-        stencil_srv[0] = 22; // X32_TYPELESS_G8X24_UINT
-        stencil_srv[1] = 4;
+        let r32_depth = depth_srv_words(39).unwrap();
+        assert_eq!(r32_depth[0], 41);
+        assert!(!is_stencil_srv_desc(&r32_depth));
+
+        let stencil_srv = stencil_srv_words(19).unwrap();
+        assert_eq!(stencil_srv[0], 22);
+        assert_eq!(stencil_srv[6], 1);
         assert!(is_stencil_srv_desc(&stencil_srv));
 
         let mut console_stencil = [0u32; 10];
@@ -834,12 +1000,19 @@ mod tests {
         let mut plane1 = [0u32; 10];
         plane1[0] = 19;
         plane1[1] = 4;
-        plane1[5] = 1;
+        plane1[6] = 1;
         assert!(is_stencil_srv_desc(&plane1));
+
+        let cube = cube_srv_words(67);
+        assert_eq!(cube[0], 67);
+        assert_eq!(cube[1], D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32);
 
         assert!(is_depth_resource_format(19) && is_depth_resource_format(40) && !is_depth_resource_format(28));
         assert!(is_stencil_resource_format(19) && is_stencil_resource_format(45) && !is_stencil_resource_format(41));
-        assert_eq!(Quality::Fast.grid().cell_bytes(), (2 * 32 * 18 + 2) * 16);
+        assert_eq!(Quality::Fast.grid().cell_bytes(), (2 * 32 * 18 + 3) * 16);
+        assert_eq!(parse_sky(None), 0.35);
+        assert_eq!(parse_sky(Some("0")), 0.0);
+        assert_eq!(parse_sky(Some("-2")), 0.35);
     }
 
     #[test]
@@ -857,42 +1030,45 @@ mod tests {
 
     #[test]
     fn buffer_access_matches_dispatched_stages() {
-        assert_eq!(buffer_access(Role::Radiance, 0.0, true), (true, true));
-        assert_eq!(buffer_access(Role::Radiance, 0.0, false), (true, false));
-        assert_eq!(buffer_access(Role::Radiance, 0.15, true), (true, true));
-        assert_eq!(buffer_access(Role::Resolve { cb: false }, 0.0, true), (true, true));
-        assert_eq!(buffer_access(Role::Resolve { cb: false }, 0.0, false), (true, false));
-        assert_eq!(buffer_access(Role::Resolve { cb: true }, 0.09, true), (true, false));
-        assert_eq!(buffer_access(Role::Air, 0.0, true), (true, false));
-        assert_eq!(buffer_access(Role::Alpha, 0.0, true), (true, false));
-        assert_eq!(buffer_access(Role::Reflect, 0.0, true), (true, false));
+        assert_eq!(buffer_access(Role::Radiance, 0.0, true, false), (true, true));
+        assert_eq!(buffer_access(Role::Radiance, 0.0, false, false), (true, false));
+        assert_eq!(buffer_access(Role::Radiance, 0.15, true, false), (true, true));
+        assert_eq!(buffer_access(Role::Resolve { cb: false }, 0.0, true, false), (true, true));
+        assert_eq!(buffer_access(Role::Resolve { cb: false }, 0.0, false, false), (true, false));
+        assert_eq!(buffer_access(Role::Resolve { cb: true }, 0.09, true, false), (true, false));
+        assert_eq!(buffer_access(Role::Air, 0.0, true, false), (true, false));
+        assert_eq!(buffer_access(Role::Alpha, 0.0, true, false), (true, false));
+        assert_eq!(buffer_access(Role::Reflect, 0.0, true, false), (true, false));
+        assert_eq!(buffer_access(Role::Reflect, 0.0, true, true), (true, true));
     }
 
     #[test]
     fn role_ready_gates_startup_half_rate_and_constant_mode() {
         // Frame 0 before Radiance/Resolve: only Radiance and Resolve (fallback) run.
-        assert!(role_ready(Role::Radiance, 0.0, false, false, true, 1.5, 1.0, 0.75));
-        assert!(role_ready(Role::Resolve { cb: false }, 0.0, false, false, true, 1.5, 1.0, 0.75));
+        assert!(role_ready(Role::Radiance, 0.0, false, false, true, 1.5, 1.0, 0.75, false));
+        assert!(role_ready(Role::Resolve { cb: false }, 0.0, false, false, true, 1.5, 1.0, 0.75, false));
+        // Reflect also wakes before gathered when sampling the sky probe cube.
+        assert!(role_ready(Role::Reflect, 0.0, false, false, true, 1.5, 1.0, 0.0, true));
         for role in [Role::Air, Role::Alpha, Role::Reflect] {
-            assert!(!role_ready(role, 0.0, false, false, true, 1.5, 1.0, 0.75));
+            assert!(!role_ready(role, 0.0, false, false, true, 1.5, 1.0, 0.75, false));
             // After Radiance but before dynamic Resolve gather: points[AVG_BASE..] is still zeroed.
-            assert!(!role_ready(role, 0.0, true, false, true, 1.5, 1.0, 0.75));
-            assert!(!role_ready(role, 0.0, false, true, true, 1.5, 1.0, 0.75));
+            assert!(!role_ready(role, 0.0, true, false, true, 1.5, 1.0, 0.75, false));
+            assert!(!role_ready(role, 0.0, false, true, true, 1.5, 1.0, 0.75, false));
             // Ready once both Radiance and dynamic Resolve have run (even on non-refresh frames).
-            assert!(role_ready(role, 0.0, true, true, true, 1.5, 1.0, 0.75));
-            assert!(role_ready(role, 0.0, true, true, false, 1.5, 1.0, 0.75));
+            assert!(role_ready(role, 0.0, true, true, true, 1.5, 1.0, 0.75, false));
+            assert!(role_ready(role, 0.0, true, true, false, 1.5, 1.0, 0.75, false));
         }
         // Non-refresh odd frame skips Radiance while keeping Resolve (`raise`) active.
-        assert!(!role_ready(Role::Radiance, 0.0, true, true, false, 1.5, 1.0, 0.75));
-        assert!(role_ready(Role::Resolve { cb: false }, 0.0, true, true, false, 1.5, 1.0, 0.75));
+        assert!(!role_ready(Role::Radiance, 0.0, true, true, false, 1.5, 1.0, 0.75, false));
+        assert!(role_ready(Role::Resolve { cb: false }, 0.0, true, true, false, 1.5, 1.0, 0.75, false));
         // Disabled multiplier suppresses the corresponding pass.
-        assert!(!role_ready(Role::Air, 0.0, true, true, true, 0.0, 1.0, 0.75));
-        assert!(!role_ready(Role::Alpha, 0.0, true, true, true, 1.5, 0.0, 0.75));
-        assert!(!role_ready(Role::Reflect, 0.0, true, true, true, 1.5, 1.0, 0.0));
+        assert!(!role_ready(Role::Air, 0.0, true, true, true, 0.0, 1.0, 0.75, false));
+        assert!(!role_ready(Role::Alpha, 0.0, true, true, true, 1.5, 0.0, 0.75, false));
+        assert!(!role_ready(Role::Reflect, 0.0, true, true, true, 1.5, 1.0, 0.0, false));
         // Constant mode runs only Resolve; Radiance skips wasted keep+mean work.
-        assert!(role_ready(Role::Resolve { cb: false }, 0.15, false, false, true, 1.5, 1.0, 0.75));
+        assert!(role_ready(Role::Resolve { cb: false }, 0.15, false, false, true, 1.5, 1.0, 0.75, false));
         for role in [Role::Radiance, Role::Air, Role::Alpha, Role::Reflect] {
-            assert!(!role_ready(role, 0.15, true, true, true, 1.5, 1.0, 0.75));
+            assert!(!role_ready(role, 0.15, true, true, true, 1.5, 1.0, 0.75, false));
         }
     }
 }

@@ -7181,8 +7181,9 @@ impl State {
 
     fn add_indirect_light(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient_rdna1::Role) {
         use crate::ambient_rdna1::{
-            AIR, ALPHA, DEPTH, DEPTH_LEGACY, LIGHT, LIGHT_CB, RADIANCE, REFLECT, Role, STENCIL, Views,
-            is_depth_resource_format, is_stencil_resource_format, is_stencil_srv_desc,
+            AIR, ALPHA, DEPTH, DEPTH_LEGACY, LIGHT, LIGHT_CB, RADIANCE, REFLECT, Role, SKY_PROBE, STENCIL, Views,
+            cube_srv_words, depth_srv_words, is_depth_resource_format, is_stencil_resource_format,
+            is_stencil_srv_desc, stencil_srv_words,
         };
         use crate::descriptor::View;
         let heap_key = self.host_heaps[0];
@@ -7190,13 +7191,37 @@ impl State {
             return;
         }
         let Some(views) = crate::descriptor::heap(heap_key as This).host() else { return };
-        let mut bind_view = |(slot, offset): (usize, u64),
-                             want_uav: bool,
-                             want_stencil: Option<bool>,
-                             check: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool|
+        let view_at = |state: &Self, (slot, offset): (usize, u64)| -> Option<View> {
+            let &Root::Table(table) = state.roots_ref(true).get(slot)? else { return None };
+            crate::descriptor::view(table + offset * 4)
+        };
+        let make_checked = |state: &mut Self,
+                            view: &View,
+                            check: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool|
          -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
-            let Some(&Root::Table(table)) = self.roots_ref(true).get(slot) else { return None };
-            let view = crate::descriptor::view(table + offset * 4)?;
+            let index = state.single(heap_key, views)?;
+            let res = match views.make_held(index, view) {
+                Ok((Some(res), HeldViewKind::Made)) => res,
+                Ok(_) | Err(_) => {
+                    state.return_single(heap_key, index);
+                    return None;
+                }
+            };
+            // SAFETY: live D3D12 resource returned by make_held.
+            let desc = unsafe { res.GetDesc() };
+            if !check(&desc) {
+                state.return_single(heap_key, index);
+                return None;
+            }
+            Some((desc, views.gpu_handle(index), res))
+        };
+        let bind_view = |state: &mut Self,
+                         cand: (usize, u64),
+                         want_uav: bool,
+                         want_stencil: Option<bool>,
+                         check: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool|
+         -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+            let view = view_at(state, cand)?;
             let ok = match &view {
                 View::Unordered(..) => want_uav,
                 View::Shader(_, desc_words) => {
@@ -7213,21 +7238,26 @@ impl State {
             if !ok {
                 return None;
             }
-            let index = self.single(heap_key, views)?;
-            let res = match views.make_held(index, &view) {
-                Ok((Some(res), HeldViewKind::Made)) => res,
-                Ok(_) | Err(_) => {
-                    self.return_single(heap_key, index);
-                    return None;
-                }
-            };
-            // SAFETY: live D3D12 resource returned by make_held.
-            let desc = unsafe { res.GetDesc() };
+            make_checked(state, &view, check)
+        };
+        let synth_plane = |state: &mut Self,
+                           cand: (usize, u64),
+                           stencil_plane: bool,
+                           check: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool|
+         -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+            let View::Shader(res_id, _) = view_at(state, cand)? else { return None };
+            let copy = crate::resource::host_copy(res_id as This)?;
+            // SAFETY: live D3D12 resource held by host_copy.
+            let desc = unsafe { copy.texture.GetDesc() };
             if !check(&desc) {
-                self.return_single(heap_key, index);
                 return None;
             }
-            Some((desc, views.gpu_handle(index), res))
+            let words = if stencil_plane {
+                stencil_srv_words(desc.Format.0)?
+            } else {
+                depth_srv_words(desc.Format.0)?
+            };
+            make_checked(state, &View::Shader(res_id, Some(words)), check)
         };
         let at = match role {
             Role::Resolve { cb } => if cb { LIGHT_CB } else { LIGHT },
@@ -7237,7 +7267,7 @@ impl State {
             Role::Alpha => ALPHA,
         };
         let any_desc = |_: &D3D12_RESOURCE_DESC| true;
-        let Some((of, image_handle, image_res)) = bind_view(at, true, None, &any_desc) else { return };
+        let Some((of, image_handle, image_res)) = bind_view(self, at, true, None, &any_desc) else { return };
         // R32_UINT (42) or R32_TYPELESS (39) for Resolve;
         // R32G32B32A32_FLOAT (2), R16G16B16A16_FLOAT (10), or R11G11B10_FLOAT (26) for Reflect/Radiance/Air.
         let fmt_ok = match role {
@@ -7253,27 +7283,82 @@ impl State {
             }
             return;
         }
-        let (depth_handle, depth_res, depth_fmt, depth_slot, stencil_handle, stencil_res, stencil_fmt) = match role {
+        let (
+            depth_handle,
+            depth_res,
+            depth_fmt,
+            depth_slot,
+            stencil_handle,
+            stencil_res,
+            stencil_fmt,
+            sky_handle,
+            sky_res,
+            sky_fmt,
+            sky_slot,
+        ) = match role {
             Role::Resolve { .. } => {
                 let fits_depth = |d: &D3D12_RESOURCE_DESC| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                         && is_depth_resource_format(d.Format.0)
                         && (d.Width, d.Height) == (of.Width, of.Height)
                 };
-                let mut chosen = bind_view(DEPTH, false, Some(false), &fits_depth)
+                let mut chosen = bind_view(self, DEPTH, false, Some(false), &fits_depth)
                     .map(|v| (v, DEPTH))
-                    .or_else(|| bind_view(DEPTH_LEGACY, false, Some(false), &fits_depth).map(|v| (v, DEPTH_LEGACY)));
+                    .or_else(|| bind_view(self, DEPTH_LEGACY, false, Some(false), &fits_depth).map(|v| (v, DEPTH_LEGACY)));
                 if chosen.is_none()
-                    && let Some(t) = p.stages.first().map(|s| s.translated())
+                    && let Some(stage) = p.stages.first()
                 {
-                    for u in t.used.iter().filter(|u| {
-                        u.kind == larp_shader::ResourceType::Srv && u.root == larp_shader::RootType::Table
-                    }) {
-                        let cand = (usize::from(u.slot), u64::from(u.table_offset_dwords));
+                    for s in &stage.promoted_table_srvs {
+                        let cand = (usize::from(s.1), u64::from(s.2) * 8);
                         if cand == DEPTH || cand == DEPTH_LEGACY {
                             continue;
                         }
-                        if let Some(v) = bind_view(cand, false, Some(false), &fits_depth) {
+                        if let Some(v) = bind_view(self, cand, false, Some(false), &fits_depth) {
+                            chosen = Some((v, cand));
+                            break;
+                        }
+                    }
+                    if chosen.is_none()
+                        && let Some(bundle) = &stage.promoted_bundle
+                    {
+                        for e in &bundle.entries {
+                            let cand = (usize::from(e.2), u64::from(e.3) * 8);
+                            if cand == DEPTH || cand == DEPTH_LEGACY {
+                                continue;
+                            }
+                            if let Some(v) = bind_view(self, cand, false, Some(false), &fits_depth) {
+                                chosen = Some((v, cand));
+                                break;
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        for u in stage.translated().used.iter().filter(|u| {
+                            u.kind == larp_shader::ResourceType::Srv && u.root == larp_shader::RootType::Table
+                        }) {
+                            let cand = (usize::from(u.slot), u64::from(u.table_offset_dwords));
+                            if cand == DEPTH || cand == DEPTH_LEGACY {
+                                continue;
+                            }
+                            if let Some(v) = bind_view(self, cand, false, Some(false), &fits_depth) {
+                                chosen = Some((v, cand));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if chosen.is_none() {
+                    chosen = synth_plane(self, STENCIL, false, &fits_depth)
+                        .map(|v| (v, STENCIL))
+                        .or_else(|| synth_plane(self, DEPTH, false, &fits_depth).map(|v| (v, DEPTH)));
+                }
+                if chosen.is_none() {
+                    for off in (0..1600u64).step_by(8) {
+                        let cand = (0usize, off);
+                        if cand == DEPTH || cand == DEPTH_LEGACY {
+                            continue;
+                        }
+                        if let Some(v) = bind_view(self, cand, false, Some(false), &fits_depth) {
                             chosen = Some((v, cand));
                             break;
                         }
@@ -7282,7 +7367,32 @@ impl State {
                 let Some(((seen, dh, dr), dslot)) = chosen else {
                     static DMISS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if DMISS.fetch_add(1, Ordering::Relaxed) < 3 {
-                        tracing::warn!("RDNA1 ambient: matching non-stencil depth view not found");
+                        let describe = |cand: (usize, u64)| -> String {
+                            match view_at(self, cand) {
+                                None => "none".to_owned(),
+                                Some(View::Shader(r, w)) => {
+                                    let rf = crate::resource::host_copy(r as This).map(|c| {
+                                        // SAFETY: live resource held by host_copy.
+                                        let d = unsafe { c.texture.GetDesc() };
+                                        (d.Format.0, d.Width, d.Height)
+                                    });
+                                    let wf = w.map(|x| (x[0], x[1], x[5], x[6]));
+                                    format!("srv(res={rf:?},w={wf:?})")
+                                }
+                                Some(View::Placed(u, r, _)) => format!("placed(u={u},dim={},fmt={})", r[0], r[5]),
+                                Some(View::Unordered(..)) => "uav".to_owned(),
+                                Some(other) => format!("{other:?}").chars().take(40).collect(),
+                            }
+                        };
+                        tracing::warn!(
+                            ?role,
+                            img_fmt = of.Format.0,
+                            img_w = of.Width,
+                            img_h = of.Height,
+                            slot_688 = %describe(DEPTH),
+                            slot_464 = %describe(STENCIL),
+                            "RDNA1 ambient: matching non-stencil depth view not found"
+                        );
                     }
                     return;
                 };
@@ -7291,24 +7401,75 @@ impl State {
                         && is_stencil_resource_format(d.Format.0)
                         && (d.Width, d.Height) == (of.Width, of.Height)
                 };
-                let (sh, sr, sfmt) = match bind_view(STENCIL, false, Some(true), &fits_stencil) {
+                let st = bind_view(self, STENCIL, false, Some(true), &fits_stencil)
+                    .or_else(|| synth_plane(self, STENCIL, true, &fits_stencil))
+                    .or_else(|| synth_plane(self, dslot, true, &fits_stencil));
+                let (sh, sr, sfmt) = match st {
                     Some((sd, h, r)) => (Some(h), Some(r), sd.Format.0),
                     None => (None, None, 0),
                 };
-                (Some(dh), Some(dr), seen.Format.0, dslot, sh, sr, sfmt)
+                (Some(dh), Some(dr), seen.Format.0, dslot, sh, sr, sfmt, None, None, 0, (0, 0))
             }
-            Role::Radiance | Role::Air | Role::Reflect | Role::Alpha => (None, None, 0, (0, 0), None, None, 0),
+            Role::Reflect => {
+                let fits_sky = |d: &D3D12_RESOURCE_DESC| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Format.0 == 67
+                        && d.DepthOrArraySize == 6
+                        && d.Width == u64::from(d.Height)
+                        && d.Width > 0
+                };
+                let try_sky = |state: &mut Self, cand: (usize, u64)| {
+                    let View::Shader(res_id, desc_words) = view_at(state, cand)? else { return None };
+                    if desc_words.is_some_and(|w| {
+                        w[1] == windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32
+                    }) {
+                        make_checked(state, &View::Shader(res_id, desc_words), &fits_sky)
+                    } else {
+                        let copy = crate::resource::host_copy(res_id as This)?;
+                        // SAFETY: live resource held by host_copy.
+                        let d = unsafe { copy.texture.GetDesc() };
+                        if !fits_sky(&d) {
+                            return None;
+                        }
+                        make_checked(state, &View::Shader(res_id, Some(cube_srv_words(d.Format.0))), &fits_sky)
+                    }
+                };
+                let mut found_sky = try_sky(self, SKY_PROBE).map(|v| (v, SKY_PROBE));
+                if found_sky.is_none() {
+                    for off in (0..1600u64).step_by(8) {
+                        let cand = (0usize, off);
+                        if cand == SKY_PROBE {
+                            continue;
+                        }
+                        if let Some(v) = try_sky(self, cand) {
+                            found_sky = Some((v, cand));
+                            break;
+                        }
+                    }
+                }
+                let (kh, kr, kfmt, kslot) = match found_sky {
+                    Some(((kd, h, r), slot)) => (Some(h), Some(r), kd.Format.0, slot),
+                    None => (None, None, 0, (0, 0)),
+                };
+                (None, None, 0, (0, 0), None, None, 0, kh, kr, kfmt, kslot)
+            }
+            Role::Radiance | Role::Air | Role::Alpha => {
+                (None, None, 0, (0, 0), None, None, 0, None, None, 0, (0, 0))
+            }
         };
         let payload = Views {
             image: image_handle,
             depth: depth_handle,
             stencil: stencil_handle,
+            sky_probe: sky_handle,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             img_fmt: of.Format.0,
             depth_fmt,
             depth_slot,
             stencil_fmt,
+            sky_probe_fmt: sky_fmt,
+            sky_probe_slot: sky_slot,
         };
         if crate::ambient_rdna1::after(list, role, &payload) {
             list.keep(&image_res);
@@ -7317,6 +7478,9 @@ impl State {
             }
             if let Some(s) = stencil_res {
                 list.keep(&s);
+            }
+            if let Some(k) = sky_res {
+                list.keep(&k);
             }
             self.host_compute_lost();
         }

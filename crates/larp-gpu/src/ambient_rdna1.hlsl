@@ -14,6 +14,7 @@
 
 #define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define RS_ST "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE))"
+#define RS_SKY "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), UAV(u1), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 
 #ifndef CX
 #define CX 32
@@ -36,6 +37,7 @@
 
 #define CELLS (CX * CY)
 #define EXT_IDX (2 * CELLS + 1)
+#define SKY_IDX (2 * CELLS + 2)
 #define POINTS (PX * PY)
 #define AVG_BASE (POINTS * 3)
 
@@ -383,6 +385,87 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef SAMPLE_SKY
+TextureCube<float3> sky_probe : register(t1);
+SamplerState sky_samp : register(s0);
+groupshared uint gs_sbins[32];
+groupshared float gs_stop;
+groupshared float3 gs_ssum[64];
+
+// Samples the title's 6-face pre-exposed sky probe cubemap (256 Fibonacci
+// directions), trims extreme sun-disk outliers above 8x median, and writes a
+// camera-angle-invariant sky ambient mean into `cells[SKY_IDX]`.
+[RootSignature(RS_SKY)]
+[numthreads(64, 1, 1)]
+void sample_sky(uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    if (tid < 32u) {
+        gs_sbins[tid] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float3 samples[4];
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = tid + k * 64u;
+        float z = 1.0 - (float(i) + 0.5) * (2.0 / 256.0);
+        float r = sqrt(saturate(1.0 - z * z));
+        float a = float(i) * 2.399963;
+        float3 sc = sky_probe.SampleLevel(sky_samp, float3(r * cos(a), z, r * sin(a)), 0.0);
+        if (any(isnan(sc)) || any(isinf(sc))) sc = 0.0;
+        sc = max(sc, 0.0);
+        samples[k] = sc;
+        float l = dot(sc, LUMA);
+        uint bin = l < exp2(-16.0) ? 0u : uint(clamp(int(floor(log2(l))) + 17, 1, 31));
+        InterlockedAdd(gs_sbins[bin], 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        uint acc = 0u;
+        uint med_bin = 0u;
+        for (uint b = 0u; b < 32u; b++) {
+            acc += gs_sbins[b];
+            if (acc >= 128u) {
+                med_bin = b;
+                break;
+            }
+        }
+        float med = med_bin == 0u ? 0.0 : exp2(float(med_bin) - 16.5);
+        gs_stop = 8.0 * max(med, 1e-4);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float cap = gs_stop;
+    float3 psum = 0.0;
+    for (uint k = 0u; k < 4u; k++) {
+        float3 sc = samples[k];
+        float l = dot(sc, LUMA);
+        psum += l > cap ? sc * (cap * rcp(l)) : sc;
+    }
+    gs_ssum[tid] = psum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) gs_ssum[tid] += gs_ssum[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0u) {
+        float3 mean_rgb = gs_ssum[0] * (1.0 / 256.0);
+        float ml = dot(mean_rgb, LUMA);
+        if (ml > 8.0) {
+            mean_rgb *= 8.0 * rcp(ml);
+            ml = 8.0;
+        }
+        float4 prev = cells[SKY_IDX];
+        bool has_prev = prev.a > 0.0 && !any(isnan(prev.rgb)) && !any(isinf(prev.rgb));
+        float3 next = mean_rgb;
+        if (has_prev) {
+            float3 prgb = max(prev.rgb, 0.0);
+            float pl = dot(prgb, LUMA);
+            bool big_jump = (ml > pl * 3.0 + 0.05) || (pl > ml * 3.0 + 0.05);
+            next = lerp(prgb, mean_rgb, big_jump ? 0.85 : 0.30);
+        }
+        cells[SKY_IDX] = float4(next, 1.0);
+    }
+}
+#endif
+
 #if defined(RAISE) || defined(TALLY_EXT)
 float3 unpack(uint v) {
     return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0);
@@ -604,6 +687,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float int_w = 1.0;
     float ext_med = 0.0;
+    float3 ext_sky_floor = 0.0;
 #ifdef USE_STENCIL
     {
         float is_int_c = ((stencil.Load(int3(p, 0)).g & 8u) != 0u) ? 1.0 : 0.0;
@@ -639,10 +723,34 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (ext_raw.y > 0.0 && !isnan(ext_raw.x) && !isinf(ext_raw.x)) {
             ext_med = max(ext_raw.x, 0.0);
         }
+        // On exterior pixels (`int_w < 1`), anchor the shaded diffuse floor to the
+        // title's pre-exposed sky probe (`cells[SKY_IDX]`, scale passed in `air`)
+        // so terrain/walls keep matching the sky-lit irradiance cache on characters
+        // even when all sky and sunlit surfaces leave the frame.
+        float sky_scale = air;
+        if (constant == 0.0 && sky_scale > 0.0) {
+            float4 sky_raw = cells[SKY_IDX];
+            if (sky_raw.a > 0.0 && !any(isnan(sky_raw.rgb)) && !any(isinf(sky_raw.rgb))) {
+                float3 srgb = max(sky_raw.rgb, 0.0);
+                float sl = dot(srgb, LUMA);
+                if (sl > 1e-5) {
+                    if (sl > 8.0) {
+                        srgb *= 8.0 * rcp(sl);
+                        sl = 8.0;
+                    }
+                    srgb = lerp(float3(sl, sl, sl), srgb, 0.80);
+                    ext_sky_floor = srgb * (sky_scale * open);
+                }
+            }
+        }
     }
 #endif
+    float3 ext_floor = max(found, ext_sky_floor);
+    float3 floor_c = lerp(ext_floor, found, int_w);
     float found_l = max(dot(found, LUMA), 1e-6);
-    float safe_base = lerp(max(found_l, ext_med), found_l, int_w);
+    float ext_floor_l = dot(ext_floor, LUMA);
+    float ext_ref = max(max(found_l, ext_med), ext_floor_l);
+    float safe_base = lerp(ext_ref, found_l, int_w);
     float bad = probe_garbage_weight(was, was_hi);
     if (bad > 0.0) {
         float was_l = dot(was, LUMA);
@@ -651,7 +759,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float int_top = max(found_l * bound, 1e-6);
     float ext_mult = most > 0.0 ? max(bound, 4.0) : 0.0;
-    float ext_top = max(max(found_l, ext_med) * ext_mult, 1e-6);
+    float ext_top = max(ext_ref * ext_mult, 1e-6);
     float top = lerp(ext_top, int_top, int_w);
     float has = dot(was, LUMA);
     if (has > top && has > 1e-6) {
@@ -664,7 +772,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float3 warm = found * (top * rcp(found_l));
         was = lerp(was, warm, 0.70 * int_w * excess * blue_leak);
     }
-    uint packed = pack(max(was, found));
+    uint packed = pack(max(was, floor_c));
     if (packed != raw_was) {
         light[p] = packed;
     }
