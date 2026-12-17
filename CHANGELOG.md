@@ -2,9 +2,9 @@
 
 All notable changes to **AKURSE** are documented in this file.
 
-## Unreleased
+## 1.1.0 — 2026-12-17
 
-Engine update merging upstream **VODKA `v0.7.7`** (`6a4f304a`) with the AKURSE / AURA GTX 16-series and 6 GB VRAM changes (launcher stays on `1.0.0` until the next packaged release).
+Engine release merging upstream **VODKA `v0.7.7`** (`6a4f304a`) with the AKURSE / AURA GTX 16-series and 6 GB VRAM upgrades.
 
 > **Upgrading from a `v0.7.6`-based build:** Keep your existing cache and allow a one-time shader translation and pipeline refresh on first launch. Compatible cached driver PSO blobs remain reusable.
 
