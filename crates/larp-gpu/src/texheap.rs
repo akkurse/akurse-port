@@ -101,7 +101,7 @@ fn allocator_flags() -> u32 {
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
-// retain an empty block and compaction waits for three top blocks of slack.
+// retain an empty block and compaction normally waits for three top blocks of slack.
 // The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
@@ -316,26 +316,51 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// Whether the pools' heaps hold enough free space for their textures to be
 /// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
 /// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps (or [`COMPACT_SLACK_BLOCKS_RELAXED`]
-/// heaps and a tenth when `relaxed` on a tight budget past its compaction
-/// threshold), the free space is stranded in heaps that hold a few textures
-/// each. With the card past its target (`card_over`), the ratio is not waited
-/// for: the streaming pressure thins textures then.
+/// worth and a quarter of the heaps, the free space is stranded in heaps
+/// that hold a few textures each. With the card past its target
+/// (`card_over`), the quarter is not waited for: the streaming pressure
+/// thins textures then. Only past the budget do we accept two blocks
+/// of slack, leaving one spare after reclaiming a whole block.
 /// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn compaction_wanted_for(heaps: u64, taken: u64, block: u64, card_over: bool, relaxed: bool) -> bool {
-    let free = heaps.saturating_sub(taken);
-    let slack = if relaxed { COMPACT_SLACK_BLOCKS_RELAXED } else { COMPACT_SLACK_BLOCKS };
-    let ratio = if relaxed { free.saturating_mul(10) >= heaps } else { free.saturating_mul(4) >= heaps };
-    block != 0 && free >= block.saturating_mul(slack) && (card_over || ratio)
-}
-
-/// [`compaction_wanted_for`] with the default quarter-heap slack ratio.
-#[cfg(test)]
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    compaction_wanted_for(heaps, taken, block, card_over, false)
+    compaction_wanted_with(heaps, taken, block, card_over, || {
+        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    })
 }
 
-/// [`compaction_wanted_for`]'s free space, in heaps. (LarpCity PR #5691.)
+/// Like [`compaction_wanted`], except `relaxed` (on a tight budget past its
+/// compaction threshold) lowers the floor to [`COMPACT_SLACK_BLOCKS_RELAXED`]
+/// heaps and a tenth of the heaps.
+pub(crate) fn compaction_wanted_for(heaps: u64, taken: u64, block: u64, card_over: bool, relaxed: bool) -> bool {
+    if !relaxed {
+        return compaction_wanted(heaps, taken, block, card_over);
+    }
+    let free = heaps.saturating_sub(taken);
+    block != 0
+        && free >= block.saturating_mul(COMPACT_SLACK_BLOCKS_RELAXED)
+        && (card_over || free.saturating_mul(10) >= heaps)
+}
+
+fn compaction_wanted_with(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
+    let free = heaps.saturating_sub(taken);
+    if block == 0 || free < block.saturating_mul(2) {
+        return false;
+    }
+    if free >= block.saturating_mul(COMPACT_SLACK_BLOCKS) {
+        return card_over || free.saturating_mul(4) >= heaps;
+    }
+    // The caller reports crossing the target. Only query the budget in
+    // the narrow range where the answer changes the decision.
+    card_over && over_budget()
+}
+
+/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// [`compaction_wanted_for`]'s free-space floor when `relaxed` (32 MiB at `BLOCK_TIGHT`).
 const COMPACT_SLACK_BLOCKS_RELAXED: u64 = 2;
@@ -534,8 +559,6 @@ mod tests {
         let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
-        // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
@@ -555,6 +578,18 @@ mod tests {
         assert!(!super::compaction_wanted_for(10 * B, 8 * B, B, true, false));
     }
 
+    #[test]
+    fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
+        const B: u64 = BLOCK_COMPACT;
+        let wanted = |free, over_budget| compaction_wanted_with(40 * B, 40 * B - free, B, true, || over_budget);
+        assert!(!wanted(2 * B - 1, true));
+        assert!(wanted(2 * B, true));
+        assert!(!wanted(2 * B, false));
+        assert!(!wanted(3 * B - 1, false));
+        assert!(wanted(3 * B, false));
+        assert!(!compaction_wanted_with(8 * B, 6 * B, B, false, || unreachable!()));
+        assert!(compaction_wanted_with(12 * B, 9 * B, B, false, || unreachable!()));
+    }
     unsafe extern "C" {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
@@ -669,7 +704,7 @@ mod tests {
     #[test]
     fn launch_block_allows_compaction_after_a_budget_drop() {
         // #871: the budget fell to 9864 MiB with 10195 MiB in use. The
-        // original 128 MiB blocks left 375 MiB just below the slack gate.
+        // original 128 MiB blocks left 375 MiB just below the normal slack gate.
         let launch = crate::cardmem::Figures {
             budget: 11175 << 20,
             system: 11175 << 20,
@@ -678,7 +713,8 @@ mod tests {
         let block = select_block_size(None, Some(launch));
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || false));
+        assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || true));
     }
 
     #[test]

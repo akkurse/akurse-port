@@ -357,6 +357,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    crate::pipeline::note_frame_reset();
     crate::descriptor::arm_reset_sweep();
     crate::rr::reset_guides(None);
     crate::sharpen::release_copy();
@@ -815,7 +816,7 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
     let (module, core) = load_core()?;
@@ -1863,10 +1864,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter = signed_jitter(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
+    );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -1958,7 +1959,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             let dispatched = crate::xess::dispatch(xess, list, state, &asked);
             drop(restore_mask);
-            let Ok(reset) = dispatched else {
+            let Ok(recorded) = dispatched else {
+                crate::dlssfg::missed_upscale(Some(title_list));
                 return;
             };
             code = FFX_OK;
@@ -1971,8 +1973,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     render,
                     upscale,
                     vectors_scale: scale,
-                    jitter,
-                    reset,
+                    jitter: recorded.jitter,
+                    reset: recorded.reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1982,7 +1984,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         });
         if !ran {
-            crate::xess::missed(xess);
+            xess.skipped();
+            crate::dlssfg::missed_upscale(None);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -1990,9 +1993,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "XeSS: a dispatch recorded nothing; the list the title named has no host list (said once)"
                 );
             }
-        }
-        if code != FFX_OK {
-            crate::dlssfg::missed_upscale(ran.then_some(title_list));
         }
         return code;
     }
@@ -2006,9 +2006,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        // The colour's host copy once, for the upscaler and Ray Reconstruction both.
+        // The colour and depth host copies once, shared by VRS, upscaler, and Ray Reconstruction.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, title_depth).cloned();
+        let found = (
+            color_res.as_ref().map(Interface::as_raw),
+            depth_res.as_ref().map(Interface::as_raw),
+            input(list, vectors),
+            output(list, out),
+        );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2053,6 +2059,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
+        if let Some(color_ref) = color_res.as_ref() {
+            crate::vrs::before_upscale(list, state, color_ref, depth_res.as_ref(), render, hdr, depth_inverted);
+        } else {
+            crate::vrs::reset(list);
+        }
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
@@ -2252,8 +2263,31 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+fn dlss_negates(fsr: bool, xess: bool, ngx: Option<bool>) -> bool {
+    !fsr && !xess && ngx == Some(true)
+}
+
+pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
+    if negate { [-jitter[0], -jitter[1]] } else { jitter }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jitter_overrides_apply_only_to_the_selected_backend() {
+        let j = [0.25, -0.5];
+        for ngx in [None, Some(false), Some(true)] {
+            for local in [false, true] {
+                for (fsr, xess) in [(true, false), (false, true), (false, false)] {
+                    let parsed = super::signed_jitter(j, super::dlss_negates(fsr, xess, ngx));
+                    let actual = super::signed_jitter(parsed, xess && local);
+                    let flip = if xess { local } else { !fsr && ngx == Some(true) };
+                    assert_eq!(actual, if flip { [-0.25, 0.5] } else { j });
+                }
+            }
+        }
+    }
+
     use super::{
         Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SrBackoff, SrIdle, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,

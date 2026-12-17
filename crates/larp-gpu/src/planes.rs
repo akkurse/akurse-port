@@ -36,14 +36,77 @@ fn parse_sdr_tone(raw: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// Default deep-shadow toe strength when `LARP_SDR_TONE_V2=1` is enabled.
+/// Kept modest (`0.45`) so it pairs cleanly with `LARP_AMBIENT_V2=1` without
+/// double-lifting outdoor shade or washing out interiors; override with
+/// `LARP_SDR_TONE_LIFT` (`0.0..=2.0`, e.g. `0.8` standalone, `0.0` for
+/// contrast/shoulder/vibrance/dither only).
+const DEFAULT_SDR_TONE_V2_LIFT: f32 = 0.45;
+const MAX_SDR_TONE_V2_LIFT: f32 = 2.0;
+
+const FLAG_HDR: u32 = 1;
+const FLAG_UI_TO_PQ: u32 = 2;
+const FLAG_SDR_TONE_V1: u32 = 4;
+const FLAG_SDR_TONE_V2: u32 = 8;
+
+fn parse_sdr_tone_v2(raw: Option<&str>) -> bool {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+}
+
+/// Whether the opt-in filmic SDR tone curve (`LARP_SDR_TONE_V2=1`) is enabled.
+/// Default off (preserves exact stock v1 `sdr_tone` output).
+pub(crate) fn sdr_tone_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sdr_tone_v2(std::env::var("LARP_SDR_TONE_V2").ok().as_deref()))
+}
+
+fn parse_sdr_tone_lift(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(DEFAULT_SDR_TONE_V2_LIFT, |v| v.min(MAX_SDR_TONE_V2_LIFT))
+}
+
+fn sdr_tone_lift() -> f32 {
+    static LIFT: OnceLock<f32> = OnceLock::new();
+    *LIFT.get_or_init(|| parse_sdr_tone_lift(std::env::var("LARP_SDR_TONE_LIFT").ok().as_deref()))
+}
+
+fn sdr_tone_dither_amp(format: DXGI_FORMAT) -> f32 {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => 1.0 / 255.0,
+        DXGI_FORMAT_R10G10B10A2_UNORM => 1.0 / 1023.0,
+        _ => 0.0,
+    }
+}
+
+fn plane_flags(hdr: bool, ui_over: bool, apply_tone: bool, v2: bool) -> u32 {
+    if hdr && ui_over {
+        FLAG_UI_TO_PQ
+    } else if hdr {
+        FLAG_HDR
+    } else if apply_tone && v2 {
+        FLAG_SDR_TONE_V2
+    } else if apply_tone {
+        FLAG_SDR_TONE_V1
+    } else {
+        0
+    }
+}
+
 /// Whether the lightweight SDR scene-plane contrast rebalance is enabled.
-/// Defaults to on whenever the RDNA1 ambient GI stand-in is active; override
-/// with `LARP_SDR_TONE=0` (off) or `LARP_SDR_TONE=1` (on).
+/// Defaults to on whenever the RDNA1 ambient GI stand-in or `LARP_SDR_TONE_V2`
+/// is active; override with `LARP_SDR_TONE=0` (master off) or `LARP_SDR_TONE=1`.
 pub(crate) fn sdr_tone_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("LARP_SDR_TONE").ok();
-        parse_sdr_tone(raw.as_deref(), crate::ambient_rdna1::on())
+        parse_sdr_tone(raw.as_deref(), crate::ambient_rdna1::on() || sdr_tone_v2_on())
     })
 }
 
@@ -76,6 +139,8 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float tone_lift;
+    float dither_amp;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -118,11 +183,60 @@ float3 sdr_tone(float3 rgb) {
     out_lin = max(lerp(out_y.xxx, out_lin, 1.05), 0.0);
     return pow(saturate(out_lin), 1.0 / 2.2);
 }
+float ign_dither(float2 pos) {
+    // Spatial-only triangular-PDF interleaved gradient noise in [-1, 1]
+    // (zero texture fetches; identical across real and FG-generated frames).
+    float n1 = frac(52.9829189 * frac(dot(pos, float2(0.06711056, 0.00583715))));
+    float n2 = frac(52.9829189 * frac(dot(pos + float2(5.588238, 5.588238), float2(0.06711056, 0.00583715))));
+    return (n1 + n2) - 1.0;
+}
+float3 sdr_tone_v2(float3 rgb, float2 pos, float lift, float dither) {
+    // flags & 8: opt-in filmic SDR scene-plane grade (LARP_SDR_TONE_V2=1).
+    // Tight deep-shadow toe (0..0.03 linear, exact 0 -> 0), gentle S-curve
+    // around 20% linear (fades out in deep toe and shoulder so lit interiors
+    // stay rich), smooth C1 highlight shoulder above 0.48 linear (softens hot
+    // speculars without v1's concave mid/high lift), perceptual tone-masked
+    // vibrance + subtle luminance-keyed AgX-like highlight desaturation, and
+    // per-channel zero-safe TPDF dither for 8/10-bit UNORM output.
+    float3 lin = pow(saturate(rgb), 2.2);
+    float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    float toe = (0.0085 * lift) * (y / (y + 0.0035)) * exp(-y * 32.0);
+    float toe_scale = (y > 1e-7) ? min((y + toe) / y, 2.30) : 2.30;
+    float y1 = y * toe_scale;
+    float s_curve = 0.20 * pow(max(y1, 1e-6) * 5.0, 1.055);
+    float w_s = smoothstep(0.012, 0.075, y1) * (1.0 - smoothstep(0.42, 0.80, y1));
+    float y2 = lerp(y1, s_curve, w_s);
+    float t = saturate((y2 - 0.48) * (1.0 / 0.52));
+    float y_out = (y2 > 0.48) ? (0.48 + 0.52 * (t - 0.075 * t * t * (1.0 - 0.5 * t))) : y2;
+    float scale = (y > 1e-7) ? (y_out / y) : toe_scale;
+    // Hue-preserving headroom cap: prevent gain from hard-clipping a saturated
+    // primary channel past 1.0 without washing neon hues toward white.
+    float in_peak = max(lin.r, max(lin.g, lin.b));
+    scale = min(scale, (in_peak > 1e-7) ? rcp(in_peak) : scale);
+    float3 out_s = pow(saturate(lin * scale), 1.0 / 2.2);
+    float sy = dot(out_s, float3(0.2126, 0.7152, 0.0722));
+    float smax = max(out_s.r, max(out_s.g, out_s.b));
+    float smin = min(out_s.r, min(out_s.g, out_s.b));
+    float sat = smax - smin;
+    float vib_mask = smoothstep(0.14, 0.34, sy) * (1.0 - smoothstep(0.68, 0.90, sy));
+    float vib_gain = 1.0 + 0.12 * (1.0 - sat) * vib_mask;
+    float hi_mask = smoothstep(0.80, 0.99, sy);
+    float chroma = vib_gain * (1.0 - 0.14 * hi_mask * hi_mask);
+    out_s = saturate(lerp(sy.xxx, out_s, chroma));
+    [branch]
+    if (dither > 0.0) {
+        out_s = saturate(out_s + step(1e-5, out_s) * (ign_dither(pos) * dither));
+    }
+    return out_s;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
+    [branch]
     if ((flags & 2u) != 0u) {
         col = sdr_ui_to_pq(col, paper_white_nits);
+    } else if ((flags & 8u) != 0u) {
+        col.rgb = sdr_tone_v2(col.rgb, c.at.xy, tone_lift, dither_amp);
     } else if ((flags & 4u) != 0u) {
         col.rgb = sdr_tone(col.rgb);
     }
@@ -131,9 +245,13 @@ float4 texel(Corner c) : SV_Target {
 float4 texel_over(Corner c) : SV_Target {
     float4 scene = plane.Sample(stretch, c.uv);
     float4 over = over_plane.Sample(stretch, c.uv);
-    if ((flags & 4u) != 0u) {
+    [branch]
+    if ((flags & 8u) != 0u) {
+        scene.rgb = sdr_tone_v2(scene.rgb, c.at.xy, tone_lift, dither_amp);
+    } else if ((flags & 4u) != 0u) {
         scene.rgb = sdr_tone(scene.rgb);
     }
+    [branch]
     if ((flags & 2u) != 0u) {
         over = sdr_ui_to_pq(over, paper_white_nits);
     }
@@ -205,7 +323,7 @@ fn make_root(device: &ID3D12Device, num_srvs: u32) -> windows::core::Result<ID3D
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 2,
+                    Num32BitValues: 4,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -302,14 +420,24 @@ fn srv_desc(viewed: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn note_sdr_tone_active(format: DXGI_FORMAT, viewed: DXGI_FORMAT) {
+fn note_sdr_tone_active(format: DXGI_FORMAT, viewed: DXGI_FORMAT, v2: bool, lift: f32) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        tracing::info!(
-            format = format.0,
-            viewed = viewed.0,
-            "present planes: SDR tone rebalance active (set LARP_SDR_TONE=0 to disable)"
-        );
+        if v2 {
+            tracing::info!(
+                format = format.0,
+                viewed = viewed.0,
+                lift,
+                dither_amp = sdr_tone_dither_amp(format),
+                "present planes: SDR tone v2 active (LARP_SDR_TONE_V2=1; set LARP_SDR_TONE_V2=0 for v1 or LARP_SDR_TONE=0 to disable)"
+            );
+        } else {
+            tracing::info!(
+                format = format.0,
+                viewed = viewed.0,
+                "present planes: SDR tone rebalance active (set LARP_SDR_TONE=0 to disable)"
+            );
+        }
     }
 }
 
@@ -467,19 +595,14 @@ pub(crate) fn record_with_tone(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let apply_tone = tone_sdr && !hdr && !blend && is_sdr_tone_format(viewed);
+        let v2 = apply_tone && sdr_tone_v2_on();
+        let lift = if v2 { sdr_tone_lift() } else { 0.0 };
+        let dither = if v2 { sdr_tone_dither_amp(format) } else { 0.0 };
         if apply_tone {
-            note_sdr_tone_active(format, viewed);
+            note_sdr_tone_active(format, viewed, v2, lift);
         }
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else if apply_tone {
-            4
-        } else {
-            0
-        };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let flags = plane_flags(hdr, blend, apply_tone, v2);
+        let constants = [crate::hdr::paper_white().to_bits(), flags, lift.to_bits(), dither.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -531,18 +654,15 @@ pub(crate) fn record_scene_and_over(
     let target = host.rtv(0, Some(back), None);
     let hdr = crate::hdr::hdr_active();
     let apply_tone = tone_sdr && !hdr && is_sdr_tone_format(scene_viewed);
+    let v2 = apply_tone && sdr_tone_v2_on();
+    let lift = if v2 { sdr_tone_lift() } else { 0.0 };
+    let dither = if v2 { sdr_tone_dither_amp(format) } else { 0.0 };
     if apply_tone {
-        note_sdr_tone_active(format, scene_viewed);
+        note_sdr_tone_active(format, scene_viewed, v2, lift);
     }
-    // flags & 2: SDR UI plane -> HDR10 PQ; flags & 4: SDR tone on `scene`.
-    let flags: u32 = if hdr {
-        2
-    } else if apply_tone {
-        4
-    } else {
-        0
-    };
-    let constants = [crate::hdr::paper_white().to_bits(), flags];
+    // flags & 2: SDR UI plane -> HDR10 PQ; flags & 4/8: SDR tone v1/v2 on `scene`.
+    let flags = plane_flags(hdr, true, apply_tone, v2);
+    let constants = [crate::hdr::paper_white().to_bits(), flags, lift.to_bits(), dither.to_bits()];
     // SAFETY: an open list; two contiguous slots of our heap; live resources
     // and objects (the pass's own live as long as the process).
     unsafe {
@@ -586,6 +706,42 @@ mod tests {
         assert!(parse_sdr_tone(Some("on"), false));
         assert!(parse_sdr_tone(Some("True"), false));
         assert!(parse_sdr_tone(Some("maybe"), true));
+    }
+
+    #[test]
+    fn parse_sdr_tone_v2_and_lift_modes() {
+        assert!(!parse_sdr_tone_v2(None));
+        assert!(!parse_sdr_tone_v2(Some("")));
+        assert!(!parse_sdr_tone_v2(Some("0")));
+        assert!(!parse_sdr_tone_v2(Some("off")));
+        assert!(!parse_sdr_tone_v2(Some("false")));
+        assert!(!parse_sdr_tone_v2(Some("maybe")));
+        assert!(parse_sdr_tone_v2(Some("1")));
+        assert!(parse_sdr_tone_v2(Some(" on ")));
+        assert!(parse_sdr_tone_v2(Some("TRUE")));
+        assert!(parse_sdr_tone_v2(Some("Yes")));
+
+        assert_eq!(parse_sdr_tone_lift(None), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("")), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("abc")), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("-0.5")), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("NaN")), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("inf")), DEFAULT_SDR_TONE_V2_LIFT);
+        assert_eq!(parse_sdr_tone_lift(Some("0")), 0.0);
+        assert_eq!(parse_sdr_tone_lift(Some(" 0.8 ")), 0.8);
+        assert_eq!(parse_sdr_tone_lift(Some("9.5")), MAX_SDR_TONE_V2_LIFT);
+
+        assert_eq!(plane_flags(false, false, false, false), 0);
+        assert_eq!(plane_flags(false, false, true, false), FLAG_SDR_TONE_V1);
+        assert_eq!(plane_flags(false, false, true, true), FLAG_SDR_TONE_V2);
+        assert_eq!(plane_flags(true, false, true, true), FLAG_HDR);
+        assert_eq!(plane_flags(true, true, true, true), FLAG_UI_TO_PQ);
+
+        assert_eq!(sdr_tone_dither_amp(DXGI_FORMAT_R8G8B8A8_UNORM), 1.0 / 255.0);
+        assert_eq!(sdr_tone_dither_amp(DXGI_FORMAT_B8G8R8A8_UNORM), 1.0 / 255.0);
+        assert_eq!(sdr_tone_dither_amp(DXGI_FORMAT_R10G10B10A2_UNORM), 1.0 / 1023.0);
+        assert_eq!(sdr_tone_dither_amp(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), 0.0);
+        assert_eq!(sdr_tone_dither_amp(DXGI_FORMAT_R16G16B16A16_FLOAT), 0.0);
     }
 
     #[test]

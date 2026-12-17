@@ -517,7 +517,7 @@ fn lower_categories() {
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
-    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
     let asked = auto_category_target(asked, process, physical, nvidia_wine);
     if asked == 0 {
         return;
@@ -1375,7 +1375,9 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
+    #[cfg(test)]
     waiters: [AtomicUsize; N],
+    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1383,7 +1385,9 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
+            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
+            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -1400,6 +1404,7 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
+        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -1407,6 +1412,7 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -1475,6 +1481,7 @@ impl RefusalKind {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -1489,8 +1496,22 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-const REFUSAL_WAIT_THRESHOLD: u32 = 64;
-const REFUSAL_WAIT_BACKOFF: Duration = Duration::from_millis(1);
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(Duration::from_millis(1)),
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1526,8 +1547,10 @@ fn reset_refusal_spin() {
     }
 }
 
+#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
+#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -1535,32 +1558,15 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RefusalAction {
-    None,
-    Yield,
-    Wait,
-}
-
-fn refusal_action_for_streak(streak: u32) -> RefusalAction {
-    if streak <= REFUSAL_SPIN_THRESHOLD {
-        RefusalAction::None
-    } else if streak <= REFUSAL_WAIT_THRESHOLD {
-        RefusalAction::Yield
-    } else {
-        RefusalAction::Wait
-    }
-}
-
-/// Counts one refusal of `kind` against this thread's streak at `epoch`,
-/// returning the escalation action for the updated streak.
-fn note_refusal_action(kind: RefusalKind, epoch: u64) -> RefusalAction {
+/// Count consecutive refusals of this kind since the last success or free.
+fn note_refusal(kind: RefusalKind, epoch: u64) -> u32 {
     let idx = kind.spin_index();
     let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
@@ -1574,12 +1580,7 @@ fn note_refusal_action(kind: RefusalKind, epoch: u64) -> RefusalAction {
         spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    refusal_action_for_streak(streak)
-}
-
-#[cfg(test)]
-fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
-    note_refusal_action(kind, epoch) != RefusalAction::None
+    streak
 }
 
 // Keep the timed-wait boundary available for the signal and wakeup tests.
@@ -1589,7 +1590,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
-    if note_refusal(kind, epoch) {
+    if note_refusal(kind, epoch) > REFUSAL_SPIN_THRESHOLD {
         kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
     }
 }
@@ -1599,15 +1600,13 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
-/// Yield for short refusal bursts without parking on a timer tick, then
-/// escalate to an event-woken 1 ms wait on sustained storms so a spinning
-/// streaming thread stops contending on `Locked::take()` / `STATE` with `free_map`.
+/// Keep the short burst and yield from RussianSanta12's larpcity/larp#6659.
+/// Sleep only on sustained pressure, after releasing both locks.
 fn backoff_refusal(kind: RefusalKind) {
-    let epoch = kind.epoch();
-    match note_refusal_action(kind, epoch) {
-        RefusalAction::None => {}
-        RefusalAction::Yield => std::thread::yield_now(),
-        RefusalAction::Wait => kind.wait_timeout_with_hook(epoch, REFUSAL_WAIT_BACKOFF, || {}),
+    match refusal_backoff(note_refusal(kind, kind.epoch())) {
+        RefusalBackoff::Spin => {}
+        RefusalBackoff::Yield => std::thread::yield_now(),
+        RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
     }
 }
 
@@ -2038,6 +2037,8 @@ fn elastic_arm(arena: u64) {
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
 /// `room` free in the texture heaps for the pool's next textures.
+/// If growth cannot use that room, being over target takes precedence
+/// over continued refusals.
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -2050,10 +2051,12 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
-        return (budget + ELASTIC_STEP).min(most);
+    // Hold at the ceiling while a step still fits. Falling through there
+    // would shrink and then regrow on identical samples above target.
+    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
+        return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -2233,6 +2236,28 @@ mod tests {
             assert_eq!(apply_elastic_step(t, step), Some(base));
             assert_eq!(t.budget(), base);
         });
+    }
+
+    #[test]
+    fn elastic_shrinks_past_target_despite_refusals_and_stops_at_the_floor() {
+        let step = ELASTIC_STEP;
+        let base = 2 * step;
+        let target = 10 * step;
+        let next = |budget, used, card, room| elastic_next(budget, base, 6 * step, used, 1, 0, card, room, target);
+        let used = base + 1;
+        let raised = 5 * step;
+        let over = target + 1;
+        assert_eq!(next(raised, used, over, 0), 4 * step);
+        assert_eq!(next(4 * step, used, over, 0), 3 * step);
+        assert_eq!(next(3 * step, used, over, 0), 3 * step);
+        assert_eq!(next(base, 0, over, 0), base);
+        assert_eq!(next(raised, used, target, 0), raised);
+        // Growth still takes precedence when a full step fits in reusable space.
+        assert_eq!(next(raised, used, over, step), raised - step);
+        let ceiling = next(raised, used, over, step + 1);
+        assert_eq!(ceiling, raised + step);
+        assert_eq!(next(ceiling, used, over, step + 1), ceiling);
+        assert_eq!(next(ceiling, used, over, 0), raised);
     }
 
     #[test]
@@ -3382,11 +3407,22 @@ mod tests {
         reset_refusal_spin();
         let kind = RefusalKind::CpuSlots(2);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            assert!(!note_refusal(kind, 4));
+            assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Spin);
         }
-        assert!(note_refusal(kind, 4));
-        assert!(!note_refusal(kind, 5));
+        assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Yield);
+        assert_eq!(note_refusal(kind, 5), 1);
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn sustained_refusal_sleep_is_bounded() {
+        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
+        for count in [17, 64] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+        }
+        for count in [65, 100_000, u32::MAX] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(Duration::from_millis(1)));
+        }
     }
 
     #[test]
@@ -3558,14 +3594,5 @@ mod tests {
         assert_eq!(reclaim_evict_limit(0, 512 << 20, cap), 448 << 20);
         assert_eq!(reclaim_evict_limit(0, 32 << 20, cap), 0);
         assert_eq!(reclaim_evict_limit(1, 448 << 20, cap), 0);
-    }
-
-    #[test]
-    fn refusal_action_escalates_from_none_to_yield_to_timed_wait() {
-        assert_eq!(refusal_action_for_streak(1), RefusalAction::None);
-        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD), RefusalAction::None);
-        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD + 1), RefusalAction::Yield);
-        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD), RefusalAction::Yield);
-        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD + 1), RefusalAction::Wait);
     }
 }

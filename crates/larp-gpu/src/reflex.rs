@@ -150,16 +150,16 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        return if wanted != Mode::Off as u8 {
+    let (wanted, paused) = effective_now();
+    if paused {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
         };
     }
     if crate::dlssfg::fsr_wanted() && !reflex_with_fsrfg() {
-        return if wanted != Mode::Off as u8 {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while FSR frame generation is active.".to_owned()
         } else {
             String::new()
@@ -209,29 +209,46 @@ enum Backend {
 ///   desync Reflex markers and cause post-reset sleep stalls.
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
-fn effective_mode(wanted: u8, pause_xefg: bool, pause_fsrfg: bool, promote_dlss: bool) -> u8 {
-    if pause_xefg || pause_fsrfg {
-        Mode::Off as u8
-    } else if wanted == Mode::Off as u8 && promote_dlss {
-        Mode::On as u8
+fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) {
+    if reserved && !force {
+        (Mode::Off as u8, true)
+    } else if wanted == Mode::Off as u8 && dlss {
+        (Mode::On as u8, false)
     } else {
-        wanted
+        (wanted, false)
+    }
+}
+
+fn pause_for_fsrfg(mode: u8, fsr: bool, force_fsr: bool) -> u8 {
+    if fsr && !force_fsr { Mode::Off as u8 } else { mode }
+}
+
+fn effective_now() -> (u8, bool) {
+    let wanted = WANTED.load(Relaxed);
+    let (mode, paused) = effective(
+        wanted,
+        crate::xefg::reserves_latency(),
+        reflex_with_xefg(),
+        crate::streamline::active() && crate::dlssfg::dlss_wanted(),
+    );
+    if paused {
+        (mode, true)
+    } else {
+        (pause_for_fsrfg(mode, crate::dlssfg::fsr_wanted(), reflex_with_fsrfg()), false)
     }
 }
 
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    let pause_xefg = crate::xefg::on() && !reflex_with_xefg();
-    if pause_xefg && wanted != Mode::Off as u8 {
+    let raw = WANTED.load(Relaxed);
+    let (mode, paused_xefg) = effective_now();
+    if paused_xefg && raw != Mode::Off as u8 {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
                 "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
             );
         }
-    }
-    let pause_fsrfg = !pause_xefg && crate::dlssfg::fsr_wanted() && !reflex_with_fsrfg();
-    if pause_fsrfg && wanted != Mode::Off as u8 {
+    } else if !paused_xefg && raw != Mode::Off as u8 && crate::dlssfg::fsr_wanted() && !reflex_with_fsrfg() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
@@ -239,9 +256,8 @@ fn wanted_now() -> u8 {
             );
         }
     }
-    effective_mode(wanted, pause_xefg, pause_fsrfg, crate::streamline::active() && crate::dlssfg::dlss_wanted())
+    mode
 }
-
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
@@ -375,7 +391,7 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if !larp_shader::emit::host_nvidia() {
+    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
         return Err("Reflex requires an NVIDIA adapter".to_owned());
     }
     let query = interface()?;
@@ -591,20 +607,30 @@ pub(crate) fn line() {
         REFUSED.swap(0, Relaxed),
     );
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{Mode, effective_mode};
+    use super::*;
 
     #[test]
-    fn effective_mode_pauses_for_xefg_and_fsrfg_and_promotes_dlss() {
-        let (off, on, boost) = (Mode::Off as u8, Mode::On as u8, Mode::Boost as u8);
-        assert_eq!(effective_mode(on, true, false, false), off);
-        assert_eq!(effective_mode(boost, false, true, false), off);
-        assert_eq!(effective_mode(off, false, true, true), off);
-        assert_eq!(effective_mode(off, false, false, true), on);
-        assert_eq!(effective_mode(boost, false, false, true), boost);
-        assert_eq!(effective_mode(off, false, false, false), off);
-        assert_eq!(effective_mode(on, false, false, false), on);
+    fn fallback_applies_latest_request_and_keeps_streamline_promotion() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(effective(wanted, true, false, false), (Mode::Off as u8, true));
+            assert_eq!(effective(wanted, true, true, false), (wanted, false));
+            for force in [false, true] {
+                assert_eq!(effective(wanted, false, force, false), (wanted, false));
+                assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
+            }
+        }
+    }
+
+    #[test]
+    fn fsrfg_pauses_reflex_unless_forced() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(pause_for_fsrfg(wanted, true, false), Mode::Off as u8);
+            assert_eq!(pause_for_fsrfg(wanted, true, true), wanted);
+            assert_eq!(pause_for_fsrfg(wanted, false, false), wanted);
+        }
     }
 }

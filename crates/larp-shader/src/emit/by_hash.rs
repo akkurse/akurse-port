@@ -132,6 +132,123 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// Opt-in volumetric cloud self-shadow sun-march step reduction (`LARP_CLOUD_SUN_STEPS`)
+// for the four hot bit-1-set `CS_Gather_Classified_{2,18,3,19}_255b235d_Wrapped` shaders
+// (`8bbcbda6008eaa37`, `776d835da5ffa646`, `915ed81ea580a276`, `87df99711607dd60`).
+// Even at `volumetrics_quality = low`, the inner Beer-Lambert sun-march loop hardcodes
+// `sunSteps = (int)max(4.0, 8.0 * saturate(1.0 - 0.0002 * t) * sqrt(maxT))` (4..8 steps,
+// 3 Texture3D samples + 475 IR insns per step). All consumers of `sunSteps` (`> 0`,
+// `1.0 / sunSteps`, loop bound) read the resulting VGPR dynamically; `v_mul_legacy_f32`
+// and `v_max_f32` leave SCC/VCC/EXEC and instruction length unchanged, and the scratch
+// VGPR (`v73` in _2/_18, `v78` in _3/_19) is overwritten with `1.0` on the next dword.
+// All four hot bit-1 permutations are patched together to prevent 8x4 tile-class seams
+// across local-light boundaries (bit 0). Cache keying is per-shader via `feed_code`.
+// Modes: unset/0 = off (4..8), 1/`half` = 2..4 (recommended), 2/`quarter` = 1..2.
+const fn code_word(len: usize, fnv: u64, at: usize, words: &'static [u32]) -> Code {
+    Code { len, fnv, from: at, to: at + 4, words, every_host: true }
+}
+
+const CLOUD_SUN_STEPS_HALF: &[Code] = &[
+    // Gather_Classified_2 (8bbcbda6008eaa37): 0x313c lit 8.0->4.0; 0x3148 v_max_f32 v115, 4.0->2.0, v73
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3140, &[0x4080_0000]),
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3148, &[0x20e6_92f4]),
+    // Gather_Classified_18 (776d835da5ffa646): identical ISA modulo class multiplier 2 -> 18
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3140, &[0x4080_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3148, &[0x20e6_92f4]),
+    // Gather_Classified_3 (915ed81ea580a276): 0x3854 lit 8.0->4.0; 0x3860 v_max_f32 v120, 4.0->2.0, v78
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x3858, &[0x4080_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x3860, &[0x20f0_9cf4]),
+    // Gather_Classified_19 (87df99711607dd60): identical ISA modulo class multiplier 3 -> 19
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x3858, &[0x4080_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x3860, &[0x20f0_9cf4]),
+];
+
+const CLOUD_SUN_STEPS_QUARTER: &[Code] = &[
+    // Same four variants: 8.0->2.0 (0x4000_0000), inline 4.0 (0xf6)->1.0 (0xf2)
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3140, &[0x4000_0000]),
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3148, &[0x20e6_92f2]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3140, &[0x4000_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3148, &[0x20e6_92f2]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x3858, &[0x4000_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x3860, &[0x20f0_9cf2]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x3858, &[0x4000_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x3860, &[0x20f0_9cf2]),
+];
+
+// Opt-in primary volumetric raymarch minimum step-size floor (`LARP_VOL_MIN_STEP`) for
+// the same four shaders: raises initial `dt` (`v_mov_b32`) and end-of-step `max(dt, floor)`
+// (`v_max_f32`) from 0.10 m (`0x3dcc_cccd`) to 0.25 m (mode 1) or 0.50 m (mode 2).
+// Loop header still clamps `dt` against `max(0.01, t_end - t)`, and Beer-Lambert
+// integration uses the actual `dt`. Offsets are disjoint from `CLOUD_SUN_STEPS_*`.
+const VOL_MIN_STEP_025: &[Code] = &[
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x0780, &[0x3e80_0000]),
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3f88, &[0x3e80_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x0780, &[0x3e80_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3f88, &[0x3e80_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x079c, &[0x3e80_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x46a8, &[0x3e80_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x079c, &[0x3e80_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x46a8, &[0x3e80_0000]),
+];
+
+const VOL_MIN_STEP_050: &[Code] = &[
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x0780, &[0x3f00_0000]),
+    code_word(18240, 0xdade_87a7_1bac_bbe9, 0x3f88, &[0x3f00_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x0780, &[0x3f00_0000]),
+    code_word(18240, 0x6682_0bf8_027c_49de, 0x3f88, &[0x3f00_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x079c, &[0x3f00_0000]),
+    code_word(20096, 0xafb9_3828_e0c0_f4d3, 0x46a8, &[0x3f00_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x079c, &[0x3f00_0000]),
+    code_word(20096, 0xffd0_bbc4_79ed_3391, 0x46a8, &[0x3f00_0000]),
+];
+
+fn parse_cloud_sun_steps(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("half") => 1,
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("quarter") => 2,
+        _ => 0,
+    }
+}
+
+fn cloud_sun_steps_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_cloud_sun_steps(std::env::var("LARP_CLOUD_SUN_STEPS").ok().as_deref()))
+}
+
+fn parse_vol_min_step(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1" | "0.25") => 1,
+        Some("2" | "0.5" | "0.50") => 2,
+        _ => 0,
+    }
+}
+
+fn vol_min_step_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_vol_min_step(std::env::var("LARP_VOL_MIN_STEP").ok().as_deref()))
+}
+
+fn cloud_vol_rules(
+    len: usize,
+    fnv: u64,
+    sun_mode: u8,
+    step_mode: u8,
+) -> impl Iterator<Item = &'static Code> {
+    let sun: &'static [Code] = match sun_mode {
+        1 => CLOUD_SUN_STEPS_HALF,
+        2 => CLOUD_SUN_STEPS_QUARTER,
+        _ => &[],
+    };
+    let step: &'static [Code] = match step_mode {
+        1 => VOL_MIN_STEP_025,
+        2 => VOL_MIN_STEP_050,
+        _ => &[],
+    };
+    sun.iter()
+        .chain(step.iter())
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -143,6 +260,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(cloud_vol_rules(len, fnv, cloud_sun_steps_mode(), vol_min_step_mode()))
 }
 
 fn code_rules_with(
@@ -476,6 +594,7 @@ impl OptProfile {
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
 struct EnvProfiles {
+    file_digest: Option<[u8; 32]>,
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
 }
@@ -513,7 +632,7 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
             }
         }
     }
-    EnvProfiles { map, wildcard }
+    EnvProfiles { map, wildcard, file_digest: None }
 }
 
 fn env_profiles() -> &'static EnvProfiles {
@@ -521,18 +640,29 @@ fn env_profiles() -> &'static EnvProfiles {
     ENV.get_or_init(|| {
         let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
             return EnvProfiles {
+                file_digest: None,
                 map: std::collections::HashMap::new(),
                 wildcard: None,
             };
         };
         let trimmed = val.trim();
-        let text = if let Some(path) = trimmed.strip_prefix('@') {
-            std::fs::read_to_string(path).unwrap_or_default()
-        } else {
-            trimmed.to_owned()
+        let Some(path) = trimmed.strip_prefix('@') else {
+            return parse_profile_spec(trimmed);
         };
-        parse_profile_spec(&text)
+        // Hash the very same read used to select the rules, including failure.
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        let text = read.unwrap_or_default();
+        hash.update(text.as_bytes());
+        let mut profiles = parse_profile_spec(&text);
+        profiles.file_digest = Some(*hash.finalize().as_bytes());
+        profiles
     })
+}
+
+pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
+    env_profiles().file_digest
 }
 
 /// The resolved optimization profile for program hash `h`.
@@ -1299,5 +1429,58 @@ mod tiled_shadow_tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+}
+
+#[cfg(test)]
+mod cloud_vol_tests {
+    use super::{cloud_vol_rules, parse_cloud_sun_steps, parse_vol_min_step};
+
+    #[test]
+    fn parses_cloud_vol_modes() {
+        assert_eq!(parse_cloud_sun_steps(None), 0);
+        assert_eq!(parse_cloud_sun_steps(Some("0")), 0);
+        assert_eq!(parse_cloud_sun_steps(Some("1")), 1);
+        assert_eq!(parse_cloud_sun_steps(Some(" HALF ")), 1);
+        assert_eq!(parse_cloud_sun_steps(Some("2")), 2);
+        assert_eq!(parse_cloud_sun_steps(Some("quarter")), 2);
+        assert_eq!(parse_cloud_sun_steps(Some("invalid")), 0);
+
+        assert_eq!(parse_vol_min_step(None), 0);
+        assert_eq!(parse_vol_min_step(Some("0")), 0);
+        assert_eq!(parse_vol_min_step(Some("1")), 1);
+        assert_eq!(parse_vol_min_step(Some("0.25")), 1);
+        assert_eq!(parse_vol_min_step(Some("2")), 2);
+        assert_eq!(parse_vol_min_step(Some("0.50")), 2);
+        assert_eq!(parse_vol_min_step(Some("invalid")), 0);
+    }
+
+    #[test]
+    fn cloud_vol_rules_are_disjoint_and_in_bounds() {
+        let targets = [
+            (18240usize, 0xdade_87a7_1bac_bbe9u64), // Gather_Classified_2
+            (18240, 0x6682_0bf8_027c_49de),         // Gather_Classified_18
+            (20096, 0xafb9_3828_e0c0_f4d3),         // Gather_Classified_3
+            (20096, 0xffd0_bbc4_79ed_3391),         // Gather_Classified_19
+        ];
+        assert_eq!(cloud_vol_rules(18240, 0, 1, 1).count(), 0);
+        for (len, fnv) in targets {
+            assert_eq!(cloud_vol_rules(len, fnv, 0, 0).count(), 0);
+            for sm in [1u8, 2] {
+                for vm in [1u8, 2] {
+                    let mut spans: Vec<_> = cloud_vol_rules(len, fnv, sm, vm).collect();
+                    assert_eq!(spans.len(), 4);
+                    spans.sort_by_key(|r| r.from);
+                    for r in &spans {
+                        assert!(r.every_host);
+                        assert!(r.from % 4 == 0 && r.to <= len);
+                        assert_eq!(r.to - r.from, r.words.len() * 4);
+                    }
+                    for w in spans.windows(2) {
+                        assert!(w[0].to <= w[1].from);
+                    }
+                }
+            }
+        }
     }
 }

@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
-    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, UserData,
+    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -216,6 +216,9 @@ struct File {
     /// `<hash>.<stage>.tuavs`: `(u_reg, table_slot, entry, encoded_shape)` in
     /// `PROMOTED_TABLE_SRV_SPACE` (`HostShader::promoted_table_uavs`).
     tuavs: Vec<(u8, u8, u32, u8)>,
+    /// Optional user-data dword index for `USER_ZERO` (`0x10a`, NVIDIA #2811),
+    /// declared by `<hash>.<stage>.uz`.
+    user_zero_dword: Option<u32>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -301,6 +304,11 @@ impl File {
             return Err(format!("missing or incompatible binding sidecar for {binding}"));
         }
         self.validate_shifts()?;
+        if let Some(uz_dw) = self.user_zero_dword
+            && (self.srv_shift_dword == Some(uz_dw) || self.tsrv_shift_dword == Some(uz_dw))
+        {
+            return Err(format!(".uz dword {uz_dw} collides with .srvs/.tsrvs shift dword"));
+        }
         if !bundled {
             return Ok(());
         }
@@ -363,31 +371,6 @@ const STRUCTURED_SHADOW: [u8; 16] = [
 
 fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
-}
-
-/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
-pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
-    if vendor != 0x10de || wine {
-        return false;
-    }
-    let name = name.to_ascii_uppercase();
-    let mut words = name.split_ascii_whitespace();
-    let blackwell = words.clone().any(|word| word == "BLACKWELL")
-        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
-            && words.any(|word| word == "RTX")
-            && words.next().is_some_and(|model| {
-                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
-                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
-            }));
-    if !blackwell {
-        return false;
-    }
-    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
-    umd().is_some_and(|version| {
-        let build = ((version >> 16) & 0xffff) as u32;
-        let revision = (version & 0xffff) as u32;
-        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
-    })
 }
 
 struct Replacements {
@@ -577,6 +560,12 @@ impl Replacements {
                 hash.update(&[u_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
             }
+            if let Some(uz_dw) = file.user_zero_dword {
+                // Tag byte 2 cannot collide with `interface`'s leading 0/1 byte,
+                // keeping hashes bit-identical when no `.uz` sidecar is attached.
+                hash.update(&[2]);
+                hash.update(&uz_dw.to_le_bytes());
+            }
             match &file.interface {
                 Some(iface) => {
                     hash.update(&[1]);
@@ -623,9 +612,111 @@ fn folder() -> Result<PathBuf, String> {
 
 include!("retired_shaders.rs");
 
+/// Retired replacements that have a `USER_ZERO` (`#2811`) fix and may be opted
+/// back in via `LARP_REVIVE_SHADERS` (each still requires a `.uz` sidecar).
+/// Permanently excluded: `6697dff15287e544.compute` (#663/#675 nightclub fog),
+/// `a6a6702e5c2a8ba9.mesh` (unaudited ground cover), `456f02b52910aabc.pixel`,
+/// and `e732a8b4bea4c0dd.vertex` (DoF composite).
+const REVIVABLE: [(&str, &str); 14] = [
+    ("adc5c689b0552cc2.mesh", "foliage_ms"),
+    ("89a622617919c92a.mesh", "foliage_ms"),
+    ("b7a81f5b96f4ca93.mesh", "pbr_ms"),
+    ("64ea0f3428db6a24.pixel", "foliage_ps"),
+    ("6539386abadf88c7.pixel", "foliage_ps"),
+    ("43e24028d4a1faef.pixel", "deferred"),
+    ("43fc2af1f70920f1.pixel", "deferred"),
+    ("2d0cace65bc05bb2.pixel", "hair"),
+    ("1d7b30217b395cd8.vertex", "tiled"),
+    ("23f70fe3863757dc.vertex", "tiled"),
+    ("25ebc92075b62822.vertex", "tiled"),
+    ("72c739b61097456d.vertex", "tiled"),
+    ("f841ad74ec6e7367.mesh", "ped"),
+    ("5bd95fdec765c0d6.mesh", "ped"),
+];
+
+/// Maximum user-data dword index accepted by a `.uz` sidecar (root-sig headroom).
+const MAX_USER_ZERO_DWORD: u32 = 31;
+
+fn parse_revive_mask(spec: &str) -> u16 {
+    let mut mask = 0u16;
+    for raw in spec.split([',', ';', ' ', '\t']) {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if matches!(tok.as_str(), "0" | "off" | "none" | "false") {
+            mask = 0;
+            continue;
+        }
+        let (neg, key) = match tok.strip_prefix(['-', '!']) {
+            Some(rest) => (true, rest),
+            None => (false, tok.as_str()),
+        };
+        let mut bits = 0u16;
+        for (i, &(stem, group)) in REVIVABLE.iter().enumerate() {
+            let matched = match key {
+                "safe" | "1" | "on" | "true" => group != "foliage_ms",
+                "all" => true,
+                _ => key == group || key == stem,
+            };
+            if matched {
+                bits |= 1u16 << i;
+            }
+        }
+        if bits == 0 {
+            tracing::warn!(token = raw.trim(), "LARP_REVIVE_SHADERS: unknown or permanently retired entry ignored");
+        } else if neg {
+            mask &= !bits;
+        } else {
+            mask |= bits;
+        }
+    }
+    mask
+}
+
+fn revive_mask() -> u16 {
+    static MASK: OnceLock<u16> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_REVIVE_SHADERS") else { return 0 };
+        let mask = parse_revive_mask(&raw);
+        if mask != 0 {
+            tracing::info!(
+                env = %raw,
+                count = mask.count_ones(),
+                "LARP_REVIVE_SHADERS: opting in retired replacements (each requires a .uz sidecar)"
+            );
+        }
+        mask
+    })
+}
+
+fn retired_with(name: &str, mask: u16) -> bool {
+    let Some(stem) = RETIRED
+        .iter()
+        .copied()
+        .find(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    else {
+        return false;
+    };
+    !REVIVABLE.iter().enumerate().any(|(i, &(s, _))| (mask & (1u16 << i)) != 0 && s == stem)
+}
+
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
-    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    retired_with(name, revive_mask())
+}
+
+fn is_revived_with(hash: &str, stage: &str, mask: u16) -> bool {
+    mask != 0
+        && REVIVABLE.iter().enumerate().any(|(i, &(stem, _))| {
+            (mask & (1u16 << i)) != 0
+                && stem.strip_suffix(stage).and_then(|s| s.strip_suffix('.')) == Some(hash)
+        })
+}
+
+/// Whether `(hash, stage)` is a retired replacement opted back in via `LARP_REVIVE_SHADERS`.
+pub(crate) fn is_revived(hash: &str, stage: &str) -> bool {
+    is_revived_with(hash, stage, revive_mask())
 }
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
@@ -652,6 +743,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tsrvs"));
     let (tuav_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
+    let (uz_decls, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "uz"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
@@ -829,7 +922,42 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for path in uz_decls {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".uz")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.uz".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a .uz declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                match read_uz(&path) {
+                    Ok(dword) => {
+                        files.get_mut(&key).expect("checked above").user_zero_dword = Some(dword);
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                        Err(format!("{why}; the replacement {name} beside it is not used"))
+                    }
+                }
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
     files.retain(|_, file| {
+        let stem = file.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if RETIRED.contains(&stem) && file.user_zero_dword.is_none() {
+            refused += 1;
+            tracing::warn!(
+                file = %file.path.display(),
+                "shader replacement refused: retired shader revived without a .uz sidecar (NVIDIA #2811); \
+                 the translation is used"
+            );
+            return false;
+        }
         let Err(why) = file.validate_sidecars(bundled) else { return true };
         refused += 1;
         tracing::warn!(
@@ -1033,6 +1161,34 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         return Err("it declares no structure view".to_owned());
     }
     Ok((views, heap))
+}
+
+/// `USER_ZERO` (`0x10a`, NVIDIA #2811) root-constant dword declared by a `.uz`
+/// sidecar: one decimal index in `0..=MAX_USER_ZERO_DWORD` (`#` starts a comment).
+fn read_uz(path: &Path) -> Result<u32, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    uz_of(&text)
+}
+
+fn uz_of(text: &str) -> Result<u32, String> {
+    let mut found: Option<u32> = None;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if found.is_some() {
+            return Err(format!("line {}: more than one USER_ZERO dword declared", n + 1));
+        }
+        let dword: u32 = line
+            .parse()
+            .map_err(|_| format!("line {}: not a single decimal user-data dword index", n + 1))?;
+        if dword > MAX_USER_ZERO_DWORD {
+            return Err(format!("line {}: USER_ZERO dword {dword} exceeds {MAX_USER_ZERO_DWORD}", n + 1));
+        }
+        found = Some(dword);
+    }
+    found.ok_or_else(|| "it declares no USER_ZERO dword".to_owned())
 }
 
 /// Native root CBVs a `.cbvs` sidecar declares: one per line,
@@ -1439,6 +1595,7 @@ fn load_bytes(
         tsrvs: Vec::new(),
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
+        user_zero_dword: None,
         interface: None,
     };
     Ok(((hash, stage), file))
@@ -1716,6 +1873,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             dword: 0,
         });
     }
+    if let Some(uz_dw) = file.user_zero_dword {
+        if with.user_data.iter().any(|u| u.index == uz_dw && u.root != RootType::Other(USER_ZERO)) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                uz_dw,
+                "shader replacement refused: .uz dword {uz_dw} collides with existing user_data; \
+                 the translation is used"
+            );
+            return None;
+        }
+        with.user_data.retain(|u| u.root != RootType::Other(USER_ZERO));
+        with.user_data.push(UserData { index: uz_dw, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     for &(t_reg, table_slot, entry, max_bytes) in &file.srvs {
         if !with.root_srvs.contains(&t_reg) {
             with.root_srvs.push(t_reg);
@@ -1959,7 +2132,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
     use std::sync::OnceLock;
 
     #[test]
@@ -1976,25 +2149,6 @@ mod tests {
             (true, true, 64, 999_999, 606_782),
         ] {
             assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
-        }
-    }
-
-    #[test]
-    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
-        let name = "NVIDIA GeForce RTX 5070 Ti";
-        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
-        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
-            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
-        }
-        assert!(!needs_shadow_od(0x10de, false, name, || None));
-        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
-        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
-        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
-        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
-            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
-        }
-        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
-            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
         }
     }
 
@@ -2036,7 +2190,9 @@ mod tests {
         let replacements = super::read(&dir, true).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
-            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
+            crate::vendor::HostPolicy::defaults(
+                crate::vendor::Vendor::Nvidia, 0, "NVIDIA GeForce RTX 5060 Ti", false, || Some(umd),
+            ).shadow_od
         };
         let name = "191ecaed66eea3b1.compute.dxil";
         let guarded = replacements.active(SHADOW, selected(1692));
@@ -2108,6 +2264,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
+            user_zero_dword: None,
             interface: None,
         }
     }
@@ -2351,6 +2508,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            user_zero_dword: None,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());
@@ -2524,5 +2682,56 @@ mod tests {
             assert!(!super::binds_root_slot(&file.bindings, 4, super::SLOT_STRIDES), "{stem} binds SLOT_STRIDES");
             assert!(!super::binds_root_slot(&file.bindings, 7, super::SLOT_FAULTS), "{stem} binds SLOT_FAULTS");
         }
+    }
+
+    #[test]
+    fn uz_sidecar_parses_single_bounded_dword() {
+        assert_eq!(super::uz_of("0\n"), Ok(0));
+        assert_eq!(super::uz_of("# nvidia #2811\n  31  # max\n"), Ok(31));
+        for bad in ["", "# empty\n", "32", "-1", "0 1", "0\n1\n", "ud0"] {
+            assert!(super::uz_of(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn revive_mask_keeps_unsafe_retired_shaders_blocked() {
+        for &(stem, _) in &super::REVIVABLE {
+            assert!(super::RETIRED.contains(&stem), "{stem} missing from RETIRED");
+        }
+        assert_eq!(super::parse_revive_mask(""), 0);
+        assert_eq!(super::parse_revive_mask("safe,off"), 0);
+        let safe = super::parse_revive_mask("safe");
+        assert!(!super::retired_with("64ea0f3428db6a24.pixel.dxil", safe));
+        assert!(!super::retired_with("64ea0f3428db6a24.pixel.uz", safe));
+        assert!(!super::retired_with("5bd95fdec765c0d6.mesh.dxil", safe));
+        assert!(super::retired_with("adc5c689b0552cc2.mesh.dxil", safe));
+        assert!(super::retired_with("6697dff15287e544.compute.dxil", safe));
+        let no_pbr = super::parse_revive_mask("safe,-pbr_ms");
+        assert!(super::retired_with("b7a81f5b96f4ca93.mesh.dxil", no_pbr));
+        let all = super::parse_revive_mask("all,6697dff15287e544.compute,a6a6702e5c2a8ba9.mesh");
+        assert!(!super::retired_with("adc5c689b0552cc2.mesh.dxil", all));
+        assert!(super::retired_with("6697dff15287e544.compute.dxil", all));
+        assert!(super::retired_with("a6a6702e5c2a8ba9.mesh.dxil", all));
+        assert!(super::retired_with("456f02b52910aabc.pixel.dxil", all));
+        assert!(super::retired_with("e732a8b4bea4c0dd.vertex.dxil", all));
+        assert!(super::is_revived_with("64ea0f3428db6a24", "pixel", safe));
+        assert!(!super::is_revived_with("64ea0f3428db6a24", "pixel", 0));
+        assert!(!super::is_revived_with("adc5c689b0552cc2", "mesh", safe));
+        assert!(super::is_revived_with("adc5c689b0552cc2", "mesh", all));
+        assert!(!super::is_revived_with("6697dff15287e544", "compute", all));
+    }
+
+    #[test]
+    fn uz_sidecar_updates_identity_only_when_present_and_rejects_shift_collision() {
+        let k = (ReplacementHash(0x64ea_0f34_28db_6a24), "pixel");
+        let mut f = test_file(7);
+        f.srv_shift_dword = Some(0);
+        f.user_zero_dword = Some(0);
+        assert!(f.validate_sidecars(false).is_err());
+        f.srv_shift_dword = None;
+        assert!(f.validate_sidecars(false).is_ok());
+        let with_uz = Replacements { files: [(k, f)].into(), shadow_od: OnceLock::new() };
+        let plain = Replacements { files: [(k, test_file(7))].into(), shadow_od: OnceLock::new() };
+        assert_ne!(with_uz.identity(false), plain.identity(false));
     }
 }

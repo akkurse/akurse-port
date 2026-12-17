@@ -2,6 +2,26 @@
 
 All notable changes to **AKURSE** are documented in this file.
 
+## Unreleased
+
+Engine update merging upstream **VODKA `v0.7.7`** (`6a4f304a`) with the AKURSE / AURA GTX 16-series and 6 GB VRAM changes (launcher stays on `1.0.0` until the next packaged release).
+
+> **Upgrading from a `v0.7.6`-based build:** Keep your existing cache and allow a one-time shader translation and pipeline refresh on first launch. Compatible cached driver PSO blobs remain reusable.
+
+### Upstream VODKA `v0.7.7` runtime merge
+- Merged `v0.7.7` CPU and GPU hot-path optimizations (including `StagedMemo`, `FlatBundleCache`, `BundleRecordCache`, `TransientTableCache`, `CopyBatch`, ordered mixed barrier coalescing, and adaptive `sendprep` splitting).
+- Adopted slot-reusing 4 MiB copy slabs (`LARP_COPY_SLAB_REUSE`), dedicated 4 MiB RT slabs, eligible prebuilt BLAS compaction, dynamic per-bin bind spare caps, elastic pager shrink, and persistent plain-ZLIB DirectStorage decoding cache.
+- Integrated unified host/translator policy (`vendor::HostPolicy`, `TranslatorPolicy`) with per-profile translation digest manifests, startup/offline PSO journaling, shared water transmission replacement shaders (`6f225b641c5b0708.compute.hlsl`, `water_transmission.hlsli`), AVX2+FMA audio/Opus/XMA SIMD improvements, Photo Mode SDR PNG export, and per-stick sensitivity/response curve tuning.
+- Preserved all AKURSE / AURA GTX 16xx and DXR 1.0 paths across the merge.
+
+### Graphics, lighting, pacing & 6 GB VRAM
+- Improved interior ambient lighting (`ambient_rdna1`) with depth-plane lookup at `(0, 688)`, D3D12 SRV `PlaneSlice` reading at word 6, interior stencil masking, and exterior sky-probe fill to prevent overexposure and daytime lighting conflicts.
+- Added adaptive and foveated Variable Rate Shading (`vrs`, with same-size soft-reset and lock-free size rejection guard), optional async present queue (`presentqueue`), and opt-in barrier optimization passes.
+- Gated `DemoteUploadedMode::Auto` shadow L0 upload demotion on active memory pressure (`include_slabbed`) to avoid unnecessary mid-frame hitching when headroom is available.
+- Added frame-generation queue capping (`MOST_IN_LINE`) and idle trimming for spare present sets.
+- Added opt-in shader translation passes (FP16, fast-math, register-pressure reduction, dominated pixel discard deduplication, wave/mesh tweaks, cloud/volumetric step tuning, and retired-shader revival), all wired into the translator cache-key policy.
+- Note for `< 10 GiB` GPUs: `v0.7.7` reserves `768 MiB` in copy-placement admission by default; set `LARP_COPY_ADMIT_RESERVE_MB=0` if pairing with an explicit tight VRAM budget.
+
 ## 1.0.0 — 2026-12-16
 
 Initial standalone public release of **AKURSE**, built on the VODKA `v0.7.6` compatibility layer and AURA GTX 16xx / DXR 1.0 optimizations.

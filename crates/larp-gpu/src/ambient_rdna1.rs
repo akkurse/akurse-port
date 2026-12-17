@@ -46,7 +46,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::{HostList, host};
+use crate::host::{Host, HostList, host};
 
 /// Programs of the title that this stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,6 +291,54 @@ fn sky() -> f32 {
     *SET.get_or_init(|| parse_sky(std::env::var("LARP_RDNA1_AMBIENT_SKY").ok().as_deref()))
 }
 
+fn parse_bool(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+fn parse_scale(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(1.0, |v| v.min(4.0))
+}
+
+/// Whether the opt-in v2 hemisphere GI + dual-radius IGN AO + FP16/LDS path is
+/// requested (`LARP_AMBIENT_V2`, default off for `8b86e61` compatibility).
+pub(crate) fn v2() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| parse_bool(std::env::var("LARP_AMBIENT_V2").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct V2Params {
+    shade_lift: f32,
+    ao: f32,
+    bounce: f32,
+    hemi: f32,
+}
+
+fn v2_params() -> V2Params {
+    static SET: OnceLock<V2Params> = OnceLock::new();
+    *SET.get_or_init(|| V2Params {
+        shade_lift: parse_scale(std::env::var("LARP_AMBIENT_SHADE_LIFT").ok().as_deref()),
+        ao: parse_scale(std::env::var("LARP_AMBIENT_AO").ok().as_deref()),
+        bounce: parse_scale(std::env::var("LARP_AMBIENT_BOUNCE").ok().as_deref()),
+        hemi: parse_scale(std::env::var("LARP_AMBIENT_HEMI").ok().as_deref()),
+    })
+}
+
+/// Whether `Role::Reflect` will sample the sky probe on the current frame.
+pub(crate) fn wants_sky_probe() -> bool {
+    if !matches!(set(), Set::Estimate(_)) || sky() <= 0.0 {
+        return false;
+    }
+    if !SKY_SAMPLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let frame = crate::frame::current();
+    let refresh = should_refresh(KEPT.load(Ordering::Acquire), GATHERED.load(Ordering::Acquire), frame);
+    refresh && LAST_SKY_FRAME.load(Ordering::Relaxed) != frame
+}
+
 /// Clock-based settling so lighting adapts smoothly regardless of FPS
 /// (750 ms tau, rate-limited in log-luminance space without instant snaps).
 fn frame_ms(role: Role) -> f32 {
@@ -354,10 +402,16 @@ impl Grid {
         self.px as u64 * self.py as u64
     }
     const fn cell_bytes(self) -> u64 {
+        self.cell_bytes_for(false)
+    }
+    const fn cell_bytes_for(self, v2: bool) -> u64 {
         // `[0..CELLS)` radiance, `[CELLS]` room mean, `[CELLS+1..2*CELLS]` positions,
-        // `[2*CELLS+1]` (`EXT_IDX`) smoothed exterior median luminance,
+        // `[2*CELLS+1]` (`EXT_IDX`) smoothed exterior luminance,
         // `[2*CELLS+2]` (`SKY_IDX`) smoothed pre-exposed sky probe cubemap mean.
-        (2 * self.cells() + 3) * 16
+        // v2 adds 5 extra float4 slots (+80 B): `SKY_TOP_IDX`, `SKY_BOT_IDX`,
+        // `HEMI_TOP_IDX`, `HEMI_BOT_IDX`, `BOUNCE_DIR_IDX`.
+        let tail = if v2 { 8 } else { 3 };
+        (2 * self.cells() + tail) * 16
     }
     const fn point_bytes(self) -> u64 {
         // 3 directional SH float4s + 1 compact float4(light.rgb, linear_z) per probe.
@@ -394,26 +448,33 @@ impl Quality {
     }
 
     const fn bytecode(self) -> StageBytecode {
+        self.bytecode_for(false)
+    }
+
+    const fn bytecode_for(self, v2: bool) -> StageBytecode {
         macro_rules! bundle {
-            ($preset:literal) => {
+            ($tag:literal, $preset:literal) => {
                 StageBytecode {
-                    keep: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_keep.dxil")),
-                    mean: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_mean.dxil")),
-                    place: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_place.dxil")),
-                    gather: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_gather.dxil")),
-                    tally_ext: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_tally_ext.dxil")),
-                    raise: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_raise.dxil")),
-                    raise_st: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_raise_st.dxil")),
-                    air: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_air.dxil")),
-                    reflect: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_reflect.dxil")),
-                    sample_sky: include_bytes!(concat!(env!("OUT_DIR"), "/ambient_", $preset, "_sample_sky.dxil")),
+                    keep: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_keep.dxil")),
+                    mean: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_mean.dxil")),
+                    place: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_place.dxil")),
+                    gather: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_gather.dxil")),
+                    tally_ext: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_tally_ext.dxil")),
+                    raise: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_raise.dxil")),
+                    raise_st: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_raise_st.dxil")),
+                    air: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_air.dxil")),
+                    reflect: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_reflect.dxil")),
+                    sample_sky: include_bytes!(concat!(env!("OUT_DIR"), "/", $tag, "_", $preset, "_sample_sky.dxil")),
                 }
             };
         }
-        match self {
-            Quality::Fast => bundle!("fast"),
-            Quality::Balanced => bundle!("balanced"),
-            Quality::High => bundle!("high"),
+        match (v2, self) {
+            (false, Quality::Fast) => bundle!("ambient", "fast"),
+            (false, Quality::Balanced) => bundle!("ambient", "balanced"),
+            (false, Quality::High) => bundle!("ambient", "high"),
+            (true, Quality::Fast) => bundle!("ambient_v2", "fast"),
+            (true, Quality::Balanced) => bundle!("ambient_v2", "balanced"),
+            (true, Quality::High) => bundle!("ambient_v2", "high"),
         }
     }
 }
@@ -434,6 +495,7 @@ struct StageBytecode {
 struct Pass {
     grid: Grid,
     quality: Quality,
+    v2: bool,
     root: ID3D12RootSignature,
     root_st: ID3D12RootSignature,
     root_sky: ID3D12RootSignature,
@@ -455,12 +517,46 @@ struct Pass {
 unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
+fn device_supports_v2(device: &ID3D12Device) -> bool {
+    let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: queries plain POD D3D12 feature structs of their exact sizes.
+    let ok1 = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+    };
+    let ok4 = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+    };
+    ok1.is_ok()
+        && ok4.is_ok()
+        && o1.WaveOps.as_bool()
+        && o1.WaveLaneCountMin <= 32
+        && o1.WaveLaneCountMax >= 32
+        && o4.Native16BitShaderOpsSupported.as_bool()
+}
+
 fn make() -> windows::core::Result<Pass> {
     let h = host().ok_or_else(windows::core::Error::empty)?;
-    let device = &h.device;
     let q = quality();
+    if v2() {
+        if device_supports_v2(&h.device) {
+            match make_with(h, q, true) {
+                Ok(pass) => return Ok(pass),
+                Err(error) => {
+                    tracing::warn!(%error, "RDNA1 ambient: v2 pipeline creation failed, falling back to v1");
+                }
+            }
+        } else {
+            tracing::warn!("RDNA1 ambient: device lacks Wave32 or native 16-bit shader ops, falling back to v1");
+        }
+    }
+    make_with(h, q, false)
+}
+
+fn make_with(h: &Host, q: Quality, use_v2: bool) -> windows::core::Result<Pass> {
+    let device = &h.device;
     let grid = q.grid();
-    let bc = q.bytecode();
+    let bc = q.bytecode_for(use_v2);
     // SAFETY: root signatures are embedded in the DXC-compiled shader blobs.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bc.keep)? };
     let root_st: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bc.tally_ext)? };
@@ -486,11 +582,12 @@ fn make() -> windows::core::Result<Pass> {
     let air = pipeline(&root, bc.air)?;
     let reflect = pipeline(&root, bc.reflect)?;
     let sample_sky = pipeline(&root_sky, bc.sample_sky)?;
-    let cells = h.uav_buffer(crate::hostmem::Pool::Copies, grid.cell_bytes()).ok_or_else(windows::core::Error::empty)?;
+    let cells = h.uav_buffer(crate::hostmem::Pool::Copies, grid.cell_bytes_for(use_v2)).ok_or_else(windows::core::Error::empty)?;
     let points = h.uav_buffer(crate::hostmem::Pool::Copies, grid.point_bytes()).ok_or_else(windows::core::Error::empty)?;
     Ok(Pass {
         grid,
         quality: q,
+        v2: use_v2,
         root,
         root_st,
         root_sky,
@@ -556,12 +653,31 @@ fn pack_constants(
     ]
 }
 
+fn pack_constants_v2(base: [u32; 14], params: V2Params, frame: u64) -> [u32; 20] {
+    let mut out = [0u32; 20];
+    out[..14].copy_from_slice(&base);
+    out[14] = params.shade_lift.to_bits();
+    out[15] = params.ao.to_bits();
+    out[16] = params.bounce.to_bits();
+    out[17] = params.hemi.to_bits();
+    out[18] = (frame & 0xFFFF) as u32;
+    out[19] = 0;
+    out
+}
+
 fn dispatch_dims(role: Role, grid: Grid, width: u32, height: u32, slices: u32) -> (u32, u32, u32) {
     match role {
         Role::Radiance => grid.cell_dispatch(),
         Role::Air | Role::Alpha => (width.div_ceil(8), height.div_ceil(8), slices.div_ceil(2)),
         Role::Reflect | Role::Resolve { .. } => (width.div_ceil(8), height.div_ceil(8), 1),
     }
+}
+
+fn dispatch_dims_for(role: Role, grid: Grid, use_v2: bool, width: u32, height: u32, slices: u32) -> (u32, u32, u32) {
+    if use_v2 && matches!(role, Role::Resolve { .. }) {
+        return (width.div_ceil(16), height.div_ceil(16), 1);
+    }
+    dispatch_dims(role, grid, width, height, slices)
 }
 
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -672,11 +788,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if matches!(role, Role::Resolve { .. }) && constant == 0.0 && !kept {
         constant = 0.09;
     }
+    let params = v2_params();
     static SAID_MASK: AtomicU32 = AtomicU32::new(0);
     let bit = said_bit(role, gathered, views.sky_probe.is_some());
     if (SAID_MASK.load(Ordering::Relaxed) & bit) == 0 && (SAID_MASK.fetch_or(bit, Ordering::Relaxed) & bit) == 0 {
         tracing::warn!(
             ?role,
+            v2 = pass.v2,
             quality = ?pass.quality,
             grid = ?(pass.grid.cx, pass.grid.cy, pass.grid.px, pass.grid.py),
             size = ?views.size,
@@ -689,6 +807,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             reflect = reflect_m,
             most = most(),
             sky = sky_m,
+            shade_lift = params.shade_lift,
+            ao = params.ao,
+            bounce = params.bounce,
+            hemi = params.hemi,
             img_fmt = views.img_fmt,
             depth_fmt = views.depth_fmt,
             depth_slot = ?views.depth_slot,
@@ -717,7 +839,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Resolve { .. } => sky_m,
         _ => air(),
     };
-    let words = pack_constants(
+    let base_words = pack_constants(
         cpp_role,
         level,
         constant,
@@ -730,7 +852,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         reflect_m,
         most(),
     );
-    let (dx, dy, dz) = dispatch_dims(cpp_role, pass.grid, views.size[0], views.size[1], views.slices);
+    let words = pack_constants_v2(base_words, params, frame);
+    let num_consts: u32 = if pass.v2 { 20 } else { 14 };
+    let (dx, dy, dz) = dispatch_dims_for(cpp_role, pass.grid, pass.v2, views.size[0], views.size[1], views.slices);
     let (cx_d, cy_d, cz_d) = pass.grid.cell_dispatch();
     let (px_d, py_d, pz_d) = pass.grid.probe_dispatch();
     let l = &list.list;
@@ -738,7 +862,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // views belong to that heap and buffers are kept alive by `list.keep`.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, num_consts, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -769,7 +893,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if will_sample_sky && let Some(sky_h) = views.sky_probe {
                     crate::barriers::compute_uav_buffers(list, &[&pass.cells]);
                     l.SetComputeRootSignature(&pass.root_sky);
-                    l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+                    l.SetComputeRoot32BitConstants(0, num_consts, words.as_ptr().cast(), 0);
                     l.SetComputeRootDescriptorTable(1, sky_h);
                     l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
                     l.SetPipelineState(&pass.sample_sky);
@@ -778,7 +902,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     SKY_SAMPLED.store(true, Ordering::Release);
                     if will_cap_reflect {
                         l.SetComputeRootSignature(&pass.root);
-                        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+                        l.SetComputeRoot32BitConstants(0, num_consts, words.as_ptr().cast(), 0);
                         l.SetComputeRootDescriptorTable(2, views.image);
                         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -813,7 +937,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if let Some(stencil) = views.stencil {
                     // Switching root signatures invalidates prior root bindings in D3D12.
                     l.SetComputeRootSignature(&pass.root_st);
-                    l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+                    l.SetComputeRoot32BitConstants(0, num_consts, words.as_ptr().cast(), 0);
                     if let Some(depth) = views.depth {
                         l.SetComputeRootDescriptorTable(1, depth);
                     }
@@ -941,35 +1065,76 @@ mod tests {
     #[test]
     fn all_ambient_dxil_blobs_are_valid() {
         let mut count = 0usize;
-        for q in [Quality::Fast, Quality::Balanced, Quality::High] {
-            let bc = q.bytecode();
-            for (name, blob) in [
-                ("keep", bc.keep),
-                ("mean", bc.mean),
-                ("place", bc.place),
-                ("gather", bc.gather),
-                ("tally_ext", bc.tally_ext),
-                ("raise", bc.raise),
-                ("raise_st", bc.raise_st),
-                ("air", bc.air),
-                ("reflect", bc.reflect),
-                ("sample_sky", bc.sample_sky),
-            ] {
-                assert!(blob.len() >= 32, "{q:?}/{name} too short: {}", blob.len());
-                assert_eq!(&blob[..4], b"DXBC", "{q:?}/{name} missing DXBC header");
-                assert!(blob[4..20].iter().any(|&b| b != 0), "{q:?}/{name} unsigned DXBC digest");
-                let parts = u32::from_le_bytes(blob[28..32].try_into().unwrap()) as usize;
-                let table_end = 32 + parts * 4;
-                assert!(blob.len() >= table_end, "{q:?}/{name} truncated chunk table");
-                let has_rts0 = (0..parts).any(|i| {
-                    let off = u32::from_le_bytes(blob[32 + i * 4..36 + i * 4].try_into().unwrap()) as usize;
-                    blob.get(off..off + 4) == Some(b"RTS0")
-                });
-                assert!(has_rts0, "{q:?}/{name} missing RTS0 chunk");
-                count += 1;
+        for use_v2 in [false, true] {
+            for q in [Quality::Fast, Quality::Balanced, Quality::High] {
+                let bc = q.bytecode_for(use_v2);
+                for (name, blob) in [
+                    ("keep", bc.keep),
+                    ("mean", bc.mean),
+                    ("place", bc.place),
+                    ("gather", bc.gather),
+                    ("tally_ext", bc.tally_ext),
+                    ("raise", bc.raise),
+                    ("raise_st", bc.raise_st),
+                    ("air", bc.air),
+                    ("reflect", bc.reflect),
+                    ("sample_sky", bc.sample_sky),
+                ] {
+                    assert!(blob.len() >= 32, "v2={use_v2}/{q:?}/{name} too short: {}", blob.len());
+                    assert_eq!(&blob[..4], b"DXBC", "v2={use_v2}/{q:?}/{name} missing DXBC header");
+                    assert!(blob[4..20].iter().any(|&b| b != 0), "v2={use_v2}/{q:?}/{name} unsigned DXBC digest");
+                    let parts = u32::from_le_bytes(blob[28..32].try_into().unwrap()) as usize;
+                    let table_end = 32 + parts * 4;
+                    assert!(blob.len() >= table_end, "v2={use_v2}/{q:?}/{name} truncated chunk table");
+                    let has_rts0 = (0..parts).any(|i| {
+                        let off = u32::from_le_bytes(blob[32 + i * 4..36 + i * 4].try_into().unwrap()) as usize;
+                        blob.get(off..off + 4) == Some(b"RTS0")
+                    });
+                    assert!(has_rts0, "v2={use_v2}/{q:?}/{name} missing RTS0 chunk");
+                    count += 1;
+                }
             }
         }
-        assert_eq!(count, 30);
+        assert_eq!(count, 60);
+    }
+
+    #[test]
+    fn v2_knobs_layout_and_constants_match_hlsl() {
+        assert!(!parse_bool(None));
+        assert!(!parse_bool(Some("")));
+        assert!(!parse_bool(Some("0")));
+        assert!(!parse_bool(Some("off")));
+        assert!(!parse_bool(Some("false")));
+        assert!(!parse_bool(Some("garbage")));
+        for truthy in ["1", "on", "TRUE", " yes "] {
+            assert!(parse_bool(Some(truthy)), "{truthy:?}");
+        }
+        assert_eq!(parse_scale(None), 1.0);
+        assert_eq!(parse_scale(Some("0")), 0.0);
+        assert_eq!(parse_scale(Some("1.75")), 1.75);
+        assert_eq!(parse_scale(Some("99.0")), 4.0);
+        assert_eq!(parse_scale(Some("-0.5")), 1.0);
+        assert_eq!(parse_scale(Some("nan")), 1.0);
+        assert_eq!(parse_scale(Some("inf")), 1.0);
+
+        let g = Quality::Balanced.grid();
+        assert_eq!(g.cell_bytes_for(false), (2 * 48 * 28 + 3) * 16);
+        assert_eq!(g.cell_bytes_for(true), (2 * 48 * 28 + 8) * 16);
+        assert_eq!(dispatch_dims_for(Role::Resolve { cb: false }, g, false, 1120, 624, 1), (140, 78, 1));
+        assert_eq!(dispatch_dims_for(Role::Resolve { cb: false }, g, true, 1120, 624, 1), (70, 39, 1));
+        assert_eq!(dispatch_dims_for(Role::Resolve { cb: true }, g, true, 1121, 625, 1), (71, 40, 1));
+        assert_eq!(dispatch_dims_for(Role::Reflect, g, true, 560, 312, 1), (70, 39, 1));
+
+        let base = pack_constants(Role::Resolve { cb: false }, 1.25, 0.0, 0.5, 0.45, 1120, 624, 33.0, 0.35, 0.75, 1.0);
+        let p = V2Params { shade_lift: 1.2, ao: 1.5, bounce: 0.8, hemi: 1.1 };
+        let w = pack_constants_v2(base, p, 0x1_002A);
+        assert_eq!(&w[..14], &base[..]);
+        assert_eq!(f32::from_bits(w[14]), 1.2);
+        assert_eq!(f32::from_bits(w[15]), 1.5);
+        assert_eq!(f32::from_bits(w[16]), 0.8);
+        assert_eq!(f32::from_bits(w[17]), 1.1);
+        assert_eq!(w[18], 0x002A);
+        assert_eq!(w[19], 0);
     }
 
     #[test]

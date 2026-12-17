@@ -154,10 +154,79 @@ const OUTPUT: usize = 6;
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
-/// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+/// `FFX_UPSCALE_ENABLE_*` create flags forwarded to frame generation or
+/// adjusted at context creation.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+fn parse_version_override(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Opt-in `LARP_FSR_VERSION` (e.g. `2.3.4` or `2.3`; unset keeps runtime
+/// default, typically newest `3.1.6` on non-FSR4 hardware).
+fn requested_version() -> Option<&'static str> {
+    static SET: OnceLock<Option<String>> = OnceLock::new();
+    SET.get_or_init(|| parse_version_override(std::env::var("LARP_FSR_VERSION").ok().as_deref())).as_deref()
+}
+
+fn match_version(requested: &str, offered: &[(u64, String)]) -> Option<(u64, String)> {
+    if let Some(found) = offered.iter().find(|(_, name)| name.eq_ignore_ascii_case(requested)) {
+        return Some(found.clone());
+    }
+    let req = requested.as_bytes();
+    offered
+        .iter()
+        .find(|(_, name)| {
+            let bytes = name.as_bytes();
+            bytes.get(req.len()) == Some(&b'.') && bytes[..req.len()].eq_ignore_ascii_case(req)
+        })
+        .cloned()
+}
+
+fn resolve_version_override() -> Option<(u64, String)> {
+    let requested = requested_version()?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    if let Some(found) = match_version(requested, &offered) {
+        return Some(found);
+    }
+    let available: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+    tracing::warn!(
+        requested,
+        available = ?available,
+        "FSR: LARP_FSR_VERSION matched no offered upscaler version; using runtime default"
+    );
+    None
+}
+
+fn parse_auto_exposure(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Opt-out `LARP_FSR_AUTO_EXPOSURE=0` clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`
+/// (bit 5) for A/B testing FSR's internal SPD luminance pass. Default keeps the
+/// title's flag intact.
+fn auto_exposure_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref());
+        if !on {
+            tracing::info!("FSR: clearing FFX_UPSCALE_ENABLE_AUTO_EXPOSURE (LARP_FSR_AUTO_EXPOSURE=0)");
+        }
+        on
+    })
+}
+
+fn effective_create_flags(title_flags: u32, auto_exposure: bool) -> u32 {
+    if auto_exposure { title_flags } else { title_flags & !AUTO_EXPOSURE }
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -320,11 +389,24 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        backend.header.next = &raw mut version_desc.header;
     }
+    let requested_override = resolve_version_override();
+    let mut override_desc = requested_override.as_ref().map(|(id, _)| ffx::OverrideVersion {
+        header: Header::new(ffx::DESC_TYPE_OVERRIDE_VERSION),
+        version_id: *id,
+    });
+    if let Some(ov) = override_desc.as_mut() {
+        if version.is_some() {
+            version_desc.header.next = &raw mut ov.header;
+        } else {
+            backend.header.next = &raw mut ov.header;
+        }
+    }
+    let flags = effective_create_flags(title.flags, auto_exposure_enabled());
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        header: Header { kind: ffx::CREATE_UPSCALE, next: &raw mut backend.header },
+        flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -342,7 +424,25 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     memory("right before the FSR context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    if (result != ffx::OK || context.is_null())
+        && let Some((id, name)) = requested_override.as_ref()
+    {
+        tracing::warn!(
+            requested = %name,
+            version_id = format_args!("{id:#x}"),
+            result,
+            "FSR: LARP_FSR_VERSION override refused; retrying with runtime default"
+        );
+        if version.is_some() {
+            version_desc.header.next = std::ptr::null_mut();
+        } else {
+            backend.header.next = std::ptr::null_mut();
+        }
+        context = std::ptr::null_mut();
+        // SAFETY: same live descriptor chain with the override node unlinked.
+        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    }
     memory("right after the FSR context is made");
     let vram_after = local_vram();
     if result != ffx::OK || context.is_null() {
@@ -375,7 +475,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let dxgi_after_mb = vram_after.map_or(0, |a| a >> 20);
     let dxgi_delta_mb = vram_before.zip(vram_after).map_or(0, |(b, a)| (a >> 20) as i64 - (b >> 20) as i64);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -489,6 +589,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(color) = host[0] {
+                crate::vrs::before_upscale(
+                    list,
+                    state,
+                    color,
+                    host[1],
+                    title.render,
+                    ctx_flags & (1 << 0) != 0,
+                    ctx_flags & (1 << 3) != 0,
+                );
+            } else {
+                crate::vrs::reset(list);
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             crate::cardzones::own(list, "layer: FSR upscale");
             result = Some(context.record(title.reset != 0, |handle, reset| {
@@ -605,5 +718,36 @@ mod tuning_tests {
         assert_eq!(parse_tuning_value(Some("5.0"), -1.0, 1.0), Some(1.0));
         let keys: Vec<u64> = TUNING_SPECS.iter().map(|s| s.1).collect();
         assert_eq!(keys, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn version_override_matches_exact_and_dot_prefix_only() {
+        assert_eq!(parse_version_override(None), None);
+        assert_eq!(parse_version_override(Some("   ")), None);
+        assert_eq!(parse_version_override(Some(" 2.3.4 ")), Some("2.3.4".to_owned()));
+        let offered = [
+            (0x316, "3.1.6".to_owned()),
+            (0x230, "2.30.0".to_owned()),
+            (0x234, "2.3.4".to_owned()),
+        ];
+        assert_eq!(match_version("2.3.4", &offered), Some((0x234, "2.3.4".to_owned())));
+        assert_eq!(match_version("2.3", &offered), Some((0x234, "2.3.4".to_owned())));
+        assert_eq!(match_version("3.1", &offered), Some((0x316, "3.1.6".to_owned())));
+        assert_eq!(match_version("2.3.", &offered), None);
+        assert_eq!(match_version("4.0", &offered), None);
+        assert_eq!(match_version("2.3", &[(1, "2.3".to_owned())]), Some((1, "2.3".to_owned())));
+    }
+
+    #[test]
+    fn auto_exposure_override_defaults_on_and_clears_only_bit_5() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("auto")] {
+            assert!(parse_auto_exposure(raw), "{raw:?}");
+        }
+        for raw in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
+            assert!(!parse_auto_exposure(raw), "{raw:?}");
+        }
+        assert_eq!(effective_create_flags(0x29, true), 0x29);
+        assert_eq!(effective_create_flags(0x29, false), 0x09);
+        assert_eq!(effective_create_flags(0x09, false), 0x09);
     }
 }

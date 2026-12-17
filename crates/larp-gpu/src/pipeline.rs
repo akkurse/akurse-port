@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -548,8 +548,11 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
+                if self.stage != "pixel"
+                    || self.container.is_empty()
+                    || (self.translated()?.replaced && !crate::shader_replace::is_revived(&self.hash, self.stage))
+                {
+                    if self.stage == "pixel" && !self.container.is_empty() {
                         tracing::warn!(
                             hash = %self.hash,
                             "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
@@ -932,8 +935,19 @@ struct Pipeline {
     /// Cached skip flag (`LARP_SKIP_PIPELINES` or opt-in `LARP_SKIP_DOF_COMPOSITE`
     /// when `depth_of_field=off`), checked by [`is_skipped`].
     skipped: bool,
+    /// Cached opt-in cadence throttle rule (`LARP_THROTTLE_SHADERS` /
+    /// `LARP_THROTTLE_DRAWS`), checked by [`is_throttled_compute`] and
+    /// [`is_throttled_draw`].
+    throttle: ThrottleSlot,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThrottleSlot {
+    None,
+    Compute(u16),
+    Draw(u16),
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -1103,6 +1117,400 @@ pub(crate) fn is_skipped(this: This) -> bool {
     true
 }
 
+const THROTTLE_MAX_PERIOD: u16 = 64;
+const THROTTLE_MAX_ENTRIES: usize = u16::MAX as usize;
+/// Run every throttled shader unconditionally for frames `0..=4` after startup,
+/// after every frame reset / alias-pool rebuild, and after its first dispatch in
+/// the current epoch (e.g. world entry after loading/menu frames).
+const THROTTLE_WARMUP_FRAMES: u64 = 5;
+const THROTTLE_FRAME_BITS: u32 = 48;
+const THROTTLE_FRAME_MASK: u64 = (1u64 << THROTTLE_FRAME_BITS) - 1;
+const THROTTLE_EPOCH_MOD: u64 = 0xFFFF;
+
+static THROTTLE_RESET_FRAME: AtomicU64 = AtomicU64::new(0);
+static THROTTLE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThrottleSpec {
+    hash: String,
+    period: u16,
+    phase: u16,
+    explicit_phase: bool,
+}
+
+struct ThrottleEntry {
+    hash: String,
+    period: u16,
+    phase: u16,
+    /// Packed `(epoch_tag << 48) | (first_frame & THROTTLE_FRAME_MASK)`, where
+    /// `epoch_tag` lies in `1..=0xFFFF` (`0` = unseen).
+    first_seen: AtomicU64,
+    logged_skip: AtomicBool,
+    logged_cull: AtomicBool,
+}
+
+fn is_shader_hash(hash: &str) -> bool {
+    hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn gcd_u16(mut a: u16, mut b: u16) -> u16 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn throttle_epoch_tag(raw_epoch: u64) -> u64 {
+    (raw_epoch % THROTTLE_EPOCH_MOD) + 1
+}
+
+/// Parses `LARP_THROTTLE_SHADERS` / `LARP_THROTTLE_DRAWS` entries of the form
+/// `<16-hex-hash>:<N>[:<phase>],...`. Entries omitting `:<phase>` are staggered
+/// deterministically to minimize expected frame collisions across equal and
+/// mixed periods (including against explicitly pinned phases).
+fn parse_throttle_rules(env_name: &str, value: &str) -> Vec<ThrottleSpec> {
+    let mut pending: Vec<(String, u16, Option<u16>)> = Vec::new();
+    for raw in value.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let mut parts = token.split(':');
+        let hash = parts.next().map(str::trim).unwrap_or_default();
+        let period_str = parts.next().map(str::trim);
+        let phase_str = parts.next().map(str::trim);
+        if parts.next().is_some() || period_str.is_none() {
+            tracing::warn!(
+                env = env_name,
+                entry = token,
+                "throttle: expects <16-hex-hash>:<N>[:<phase>], entry ignored"
+            );
+            continue;
+        }
+        if !is_shader_hash(hash) {
+            tracing::warn!(
+                env = env_name,
+                hash,
+                "throttle: expects 16-digit hex shader hash, entry ignored"
+            );
+            continue;
+        }
+        let Some(period) = period_str.and_then(|s| s.parse::<u16>().ok()) else {
+            tracing::warn!(env = env_name, entry = token, "throttle: invalid period N, entry ignored");
+            continue;
+        };
+        if period == 1 {
+            tracing::info!(
+                env = env_name,
+                entry = token,
+                "throttle: period 1 runs every frame (no-op), entry ignored"
+            );
+            continue;
+        }
+        if period == 0 || period > THROTTLE_MAX_PERIOD {
+            tracing::warn!(
+                env = env_name,
+                entry = token,
+                max = THROTTLE_MAX_PERIOD,
+                "throttle: period N must be in 2..=max (1 = no-op), entry ignored"
+            );
+            continue;
+        }
+        let explicit = match phase_str {
+            None => None,
+            Some(s) => match s.parse::<u16>() {
+                Ok(p) if p < period => Some(p),
+                _ => {
+                    tracing::warn!(
+                        env = env_name,
+                        entry = token,
+                        period,
+                        "throttle: phase must satisfy 0 <= phase < N, entry ignored"
+                    );
+                    continue;
+                }
+            },
+        };
+        let hash = hash.to_ascii_lowercase();
+        if pending.iter().any(|(h, _, _)| *h == hash) {
+            tracing::warn!(
+                env = env_name,
+                hash = hash.as_str(),
+                "throttle: duplicate shader hash, keeping first entry"
+            );
+            continue;
+        }
+        if pending.len() >= THROTTLE_MAX_ENTRIES {
+            tracing::warn!(
+                env = env_name,
+                max = THROTTLE_MAX_ENTRIES,
+                "throttle: entry limit reached, ignoring remaining entries"
+            );
+            break;
+        }
+        pending.push((hash, period, explicit));
+    }
+    // Seed explicitly pinned phases first so auto-staggered rules avoid them
+    // while keeping the caller's input order in the returned slice.
+    let mut assigned: Vec<(u16, u16)> = pending
+        .iter()
+        .filter_map(|entry| entry.2.map(|p| (entry.1, p)))
+        .collect();
+    let mut specs = Vec::with_capacity(pending.len());
+    for (hash, period, explicit) in pending {
+        let (phase, explicit_phase) = match explicit {
+            Some(p) => (p, true),
+            None => {
+                let mut best_phase = 0u16;
+                let mut best_score = u64::MAX;
+                for candidate in 0..period {
+                    let mut score = 0u64;
+                    for &(other_period, other_phase) in &assigned {
+                        let g = gcd_u16(period, other_period);
+                        if candidate % g == other_phase % g {
+                            // Scaled collision rate: 1 / lcm = g / (period * other_period).
+                            score = score.saturating_add(
+                                1_000_000_000u64 * u64::from(g)
+                                    / (u64::from(period) * u64::from(other_period)),
+                            );
+                        }
+                    }
+                    if score < best_score {
+                        best_score = score;
+                        best_phase = candidate;
+                        if score == 0 {
+                            break;
+                        }
+                    }
+                }
+                assigned.push((period, best_phase));
+                (best_phase, false)
+            }
+        };
+        specs.push(ThrottleSpec { hash, period, phase, explicit_phase });
+    }
+    specs
+}
+
+impl ThrottleEntry {
+    fn from_spec(spec: ThrottleSpec) -> Self {
+        Self {
+            hash: spec.hash,
+            period: spec.period,
+            phase: spec.phase,
+            first_seen: AtomicU64::new(0),
+            logged_skip: AtomicBool::new(false),
+            logged_cull: AtomicBool::new(false),
+        }
+    }
+
+    fn should_skip_at(&self, frame: u64, reset_frame: u64, raw_epoch: u64) -> bool {
+        if frame < reset_frame {
+            return false;
+        }
+        let tag = throttle_epoch_tag(raw_epoch);
+        let frame_lo = frame & THROTTLE_FRAME_MASK;
+        let mut cur = self.first_seen.load(Ordering::Relaxed);
+        loop {
+            if (cur >> THROTTLE_FRAME_BITS) == tag {
+                let first = cur & THROTTLE_FRAME_MASK;
+                if frame_lo.saturating_sub(first) < THROTTLE_WARMUP_FRAMES {
+                    return false;
+                }
+                break;
+            }
+            let next = (tag << THROTTLE_FRAME_BITS) | frame_lo;
+            match self.first_seen.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return false,
+                Err(observed) => cur = observed,
+            }
+        }
+        if frame.saturating_sub(reset_frame) < THROTTLE_WARMUP_FRAMES {
+            return false;
+        }
+        (frame % u64::from(self.period)) != u64::from(self.phase)
+    }
+}
+
+fn load_throttle_entries(env_name: &str) -> Vec<ThrottleEntry> {
+    let value = std::env::var(env_name).unwrap_or_default();
+    let specs = parse_throttle_rules(env_name, &value);
+    if !specs.is_empty() {
+        tracing::info!(
+            env = env_name,
+            count = specs.len(),
+            warmup_frames = THROTTLE_WARMUP_FRAMES,
+            "pipeline: shader cadence throttling enabled (opt-in; verify outputs are persistent, not overwritten in AliasPool or ping-ponged on even periods)"
+        );
+        for spec in &specs {
+            tracing::info!(
+                env = env_name,
+                hash = spec.hash.as_str(),
+                period = spec.period,
+                phase = spec.phase,
+                explicit_phase = spec.explicit_phase,
+                "pipeline: throttle rule registered"
+            );
+        }
+    }
+    specs.into_iter().map(ThrottleEntry::from_spec).collect()
+}
+
+fn compute_throttle_entries() -> &'static [ThrottleEntry] {
+    static ENTRIES: OnceLock<Vec<ThrottleEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| load_throttle_entries("LARP_THROTTLE_SHADERS"))
+}
+
+fn draw_throttle_entries() -> &'static [ThrottleEntry] {
+    static ENTRIES: OnceLock<Vec<ThrottleEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| load_throttle_entries("LARP_THROTTLE_DRAWS"))
+}
+
+fn find_throttle_index(
+    shaders: &[Arc<Shader>],
+    stage: &str,
+    entries: &[ThrottleEntry],
+    env_name: &str,
+) -> Option<u16> {
+    if entries.is_empty() {
+        return None;
+    }
+    let is_cull = shaders.iter().any(|shader| shader.cull);
+    for shader in shaders {
+        if shader.stage != stage {
+            continue;
+        }
+        if let Some(idx) = entries.iter().position(|entry| entry.hash == shader.hash) {
+            if is_cull {
+                let entry = &entries[idx];
+                if !entry.logged_cull.load(Ordering::Relaxed)
+                    && !entry.logged_cull.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        env = env_name,
+                        hash = entry.hash.as_str(),
+                        "pipeline: refusing to throttle cull-chain shader (LARP_CULL_FIRST)"
+                    );
+                }
+                return None;
+            }
+            return Some(idx as u16);
+        }
+    }
+    None
+}
+
+fn throttle_slot(shaders: &[Arc<Shader>]) -> ThrottleSlot {
+    if let Some(idx) = find_throttle_index(
+        shaders,
+        "compute",
+        compute_throttle_entries(),
+        "LARP_THROTTLE_SHADERS",
+    ) {
+        return ThrottleSlot::Compute(idx);
+    }
+    if let Some(idx) = find_throttle_index(
+        shaders,
+        "pixel",
+        draw_throttle_entries(),
+        "LARP_THROTTLE_DRAWS",
+    ) {
+        return ThrottleSlot::Draw(idx);
+    }
+    ThrottleSlot::None
+}
+
+fn check_throttle_entry(entry: &ThrottleEntry, env_name: &str) -> bool {
+    let frame = crate::frame::current();
+    // Load epoch before reset_frame to pair with Release/AcqRel in `note_frame_reset`.
+    let raw_epoch = THROTTLE_EPOCH.load(Ordering::Acquire);
+    let reset_frame = THROTTLE_RESET_FRAME.load(Ordering::Acquire);
+    if !entry.should_skip_at(frame, reset_frame, raw_epoch) {
+        return false;
+    }
+    if !entry.logged_skip.load(Ordering::Relaxed)
+        && !entry.logged_skip.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            env = env_name,
+            hash = entry.hash.as_str(),
+            period = entry.period,
+            phase = entry.phase,
+            frame,
+            "pipeline: throttling shader (first skipped dispatch/draw)"
+        );
+    }
+    true
+}
+
+/// Re-arms the 5-frame (`0..=4`) warmup window for `LARP_THROTTLE_SHADERS` and
+/// `LARP_THROTTLE_DRAWS` after a title frame reset or alias-pool reservation.
+/// Lock-free and safe to call under `regions::OWNED`.
+pub(crate) fn note_frame_reset() {
+    let frame = crate::frame::current();
+    THROTTLE_RESET_FRAME.fetch_max(frame, Ordering::Release);
+    THROTTLE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Whether compute pipeline `this` is skipped on the current frame by opt-in
+/// `LARP_THROTTLE_SHADERS`. Always returns `false` when unset, for cull-chain
+/// pipelines, and during frames `0..=4` after startup, first use, or frame reset.
+pub(crate) fn is_throttled_compute(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    match pipeline(this).throttle {
+        ThrottleSlot::Compute(idx) => {
+            check_throttle_entry(&compute_throttle_entries()[usize::from(idx)], "LARP_THROTTLE_SHADERS")
+        }
+        _ => false,
+    }
+}
+
+/// Whether graphics pipeline `this` is skipped on the current frame by opt-in
+/// `LARP_THROTTLE_DRAWS`. Always returns `false` when unset, for cull-chain
+/// pipelines, and during frames `0..=4` after startup, first use, or frame reset.
+pub(crate) fn is_throttled_draw(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    match pipeline(this).throttle {
+        ThrottleSlot::Draw(idx) => {
+            check_throttle_entry(&draw_throttle_entries()[usize::from(idx)], "LARP_THROTTLE_DRAWS")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn throttle_reason(slot: ThrottleSlot) -> Option<String> {
+    let entry = match slot {
+        ThrottleSlot::None => return None,
+        ThrottleSlot::Compute(idx) => &compute_throttle_entries()[usize::from(idx)],
+        ThrottleSlot::Draw(idx) => &draw_throttle_entries()[usize::from(idx)],
+    };
+    Some(format!("throttled shader {} (1/{} phase {})", entry.hash, entry.period, entry.phase))
+}
+
+/// Counts a draw or dispatch skipped on this frame by `LARP_THROTTLE_SHADERS`
+/// or `LARP_THROTTLE_DRAWS` (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_throttled(this: This) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(why) = throttle_reason(pipeline(this).throttle) {
+        note_why_of(this, why);
+    }
+}
+
 pub(crate) fn note_primary_gather_neutral_dispatch(p: &host::HostPipeline, kind: &'static str) {
     if !crate::shader_replace::primary_gather_neutral_enabled() {
         return;
@@ -1141,6 +1549,7 @@ pub(crate) fn note_drop(this: This) {
         skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| p.skipped.then(|| format!("skipped DoF composite {DOF_COMPOSITE_HASH}")))
+            .or_else(|| if is_throttled_draw(this) { throttle_reason(p.throttle) } else { None })
             .or_else(|| {
                 let why = make::missing(&p.host);
                 if why.as_deref() == Some("being made") {
@@ -1215,6 +1624,7 @@ fn hand_out(
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
     let skipped = is_dof_composite_skipped(&shaders) || skipped_shader(&shaders).is_some();
+    let throttle = throttle_slot(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -1234,6 +1644,7 @@ fn hand_out(
         quad,
         builder,
         skipped,
+        throttle,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1398,6 +1809,32 @@ mod make;
 mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
+
+/// App-owned crash reporting. Only the request key identifies work at queue
+/// admission. Blob name, descriptor kind and load/make belong to one attempt.
+pub struct PsoObserver {
+    pub defer: fn(u128) -> bool,
+    pub attempt: fn(u128, bool, &str, &str, &str, &mut dyn FnMut()),
+    pub drained: fn(),
+}
+
+static PSO_OBSERVER: OnceLock<PsoObserver> = OnceLock::new();
+
+pub fn install_pso_observer(observer: PsoObserver) {
+    let _ = PSO_OBSERVER.set(observer);
+}
+
+fn pso_observer() -> Option<&'static PsoObserver> {
+    PSO_OBSERVER.get().filter(|_| crate::vendor::policy().journal_startup_psos && make::lazy_pipelines())
+}
+
+/// Called only after require_gameplay_device selected and published the host.
+pub fn startup_journal_adapter() -> Option<u64> {
+    pso_observer()?;
+    // SAFETY: the initialized gameplay host owns the device.
+    let luid = unsafe { crate::host::host()?.device.GetAdapterLuid() };
+    Some((luid.HighPart as u64) << 32 | u64::from(luid.LowPart))
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1628,8 +2065,6 @@ pub fn warm_quad_container(container: &[u8]) -> Result<bool, String> {
     }
     crate::shader_cache::host_shader_quad_masked(container).map(|_| true)
 }
-
-pub(crate) use make::set_glass_safe_device;
 
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
 /// under the same AMD driver policy used during live pipeline creation.
@@ -1926,5 +2361,115 @@ mod shed_tests {
         for truthy in ["1", " 1 ", "true", "TRUE", "yes", "on", "ON"] {
             assert!(parse_skip_dof(Some(truthy)), "expected truthy: {truthy:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    const A: &str = "0000000000000001";
+    const B: &str = "0000000000000002";
+    const C: &str = "0000000000000003";
+    const D: &str = "0000000000000004";
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_throttle_rules() {
+        assert!(parse_throttle_rules("TEST", "").is_empty());
+        assert!(parse_throttle_rules("TEST", " , , ").is_empty());
+        let raw = format!(
+            "short:2, gggggggggggggggg:2, {A}, {A}:, {A}:0, {A}:1, {A}:65, {A}:2:2, {A}:2:, {A}:2:0:1, {B}:2, 000000000000000B:4, {B}:3, 940C2635DC1312F4:4:2"
+        );
+        let specs = parse_throttle_rules("TEST", &raw);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].hash, B);
+        assert_eq!(specs[0].period, 2);
+        assert!(!specs[0].explicit_phase);
+        assert_eq!(specs[1].hash, "000000000000000b");
+        assert_eq!(specs[1].period, 4);
+        assert!(!specs[1].explicit_phase);
+        assert_eq!(specs[2].hash, "940c2635dc1312f4");
+        assert_eq!((specs[2].period, specs[2].phase, specs[2].explicit_phase), (4, 2, true));
+    }
+
+    #[test]
+    fn auto_staggers_equal_mixed_and_pinned_phases() {
+        let equal = parse_throttle_rules("TEST", &format!("{A}:2,{B}:2,{C}:2,{D}:2"));
+        let phases: Vec<u16> = equal.iter().map(|s| s.phase).collect();
+        assert_eq!(phases, vec![0, 1, 0, 1]);
+
+        let triad = parse_throttle_rules("TEST", &format!("{A}:3,{B}:3,{C}:3"));
+        let phases: Vec<u16> = triad.iter().map(|s| s.phase).collect();
+        assert_eq!(phases, vec![0, 1, 2]);
+
+        // A:2 (0,2) + B:4 (1) + C:4 (3) -> exactly 1 active pass every frame.
+        let mixed = parse_throttle_rules("TEST", &format!("{A}:2,{B}:4,{C}:4"));
+        let phases: Vec<u16> = mixed.iter().map(|s| s.phase).collect();
+        assert_eq!(phases, vec![0, 1, 3]);
+        for frame in 0..4u16 {
+            let active = mixed.iter().filter(|s| frame % s.period == s.phase).count();
+            assert_eq!(active, 1, "frame {frame} should run exactly 1 pass");
+        }
+
+        // Explicitly pinned phase 0 on B forces auto-assigned A onto phase 1.
+        let pinned = parse_throttle_rules("TEST", &format!("{A}:4,{B}:4:0"));
+        assert_eq!(pinned[0].phase, 1);
+        assert!(!pinned[0].explicit_phase);
+        assert_eq!(pinned[1].phase, 0);
+        assert!(pinned[1].explicit_phase);
+    }
+
+    #[test]
+    fn warmup_protects_startup_late_entry_and_frame_resets() {
+        let entry = ThrottleEntry::from_spec(ThrottleSpec {
+            hash: A.to_owned(),
+            period: 2,
+            phase: 0,
+            explicit_phase: true,
+        });
+        for frame in 0..=4 {
+            assert!(!entry.should_skip_at(frame, 0, 0), "startup frame {frame} must run");
+        }
+        assert!(entry.should_skip_at(5, 0, 0));
+        assert!(!entry.should_skip_at(6, 0, 0));
+        assert!(entry.should_skip_at(7, 0, 0));
+
+        // Shader first seen at world entry (frame 850, after menu) still warms up for 850..=854.
+        let late = ThrottleEntry::from_spec(ThrottleSpec {
+            hash: B.to_owned(),
+            period: 2,
+            phase: 1,
+            explicit_phase: true,
+        });
+        for frame in 850..=854 {
+            assert!(!late.should_skip_at(frame, 0, 0), "late-entry frame {frame} must run");
+        }
+        assert!(!late.should_skip_at(855, 0, 0));
+        assert!(late.should_skip_at(856, 0, 0));
+
+        // Frame reset at 1000: trailing pre-reset frame 999 runs without advancing first_seen,
+        // then 1000..=1004 all run before throttling resumes at 1005.
+        assert!(!late.should_skip_at(999, 1000, 1));
+        for frame in 1000..=1004 {
+            assert!(!late.should_skip_at(frame, 1000, 1), "post-reset frame {frame} must run");
+        }
+        assert!(!late.should_skip_at(1005, 1000, 1));
+        assert!(late.should_skip_at(1006, 1000, 1));
+
+        // Reset at 1100 followed by loading screen until 1200: warms up 1200..=1204.
+        for frame in 1200..=1204 {
+            assert!(!late.should_skip_at(frame, 1100, 2), "post-load frame {frame} must run");
+        }
+        assert!(!late.should_skip_at(1205, 1100, 2));
+        assert!(late.should_skip_at(1206, 1100, 2));
+    }
+
+    #[test]
+    fn epoch_tag_never_collides_with_unseen_zero_sentinel() {
+        assert_eq!(throttle_epoch_tag(0), 1);
+        assert_eq!(throttle_epoch_tag(0xFFFE), 0xFFFF);
+        assert_eq!(throttle_epoch_tag(0xFFFF), 1);
+        assert_eq!(throttle_epoch_tag(u64::MAX), (u64::MAX % 0xFFFF) + 1);
+        assert_ne!(throttle_epoch_tag(u64::MAX), 0);
     }
 }

@@ -21,9 +21,9 @@
 ## What's inside
 
 - **Minimalist AKURSE launcher** — clean, flat monochrome graphite interface with a custom geometric icon, 7 switchable color themes (plus Palette Studio), 14 launcher languages, and a matching in-game overlay palette.
-- **Non-RT / GTX 16-series graphics & lighting** — lightweight software ray-tracing mode, interior ambient lighting with configurable probe-grid quality, anti-blotch and shadow-flicker fixes, and neutral stub options for GPUs without hardware RT cores.
-- **6 GB VRAM stability** — proactive near-band texture thinning inside the VRAM margin, small-category retention (so characters keep detail when memory is tight), and shadow L0 upload demotion.
-- **CPU & frame-prep overhead reductions** — asynchronous queue submission offload, scoped barriers, per-thread affine allocator pools, striped page-watch tracking, indexed pending promotion, and a D3D12 background-processing disable toggle on gameplay devices (plus an upstream-compatible runtime binary so existing shader caches stay usable).
+- **Non-RT / GTX 16-series graphics & lighting** — lightweight software ray-tracing mode, interior ambient lighting with configurable probe-grid quality, exterior sky-probe fill, anti-blotch and shadow-flicker fixes, opt-in adaptive/foveated VRS, and neutral stub options for GPUs without hardware RT cores.
+- **6 GB VRAM stability** — proactive near-band texture thinning inside the VRAM margin, small-category retention (so characters keep detail when memory is tight), pressure-gated shadow L0 upload demotion, and slot-reusing 4 MiB copy slabs.
+- **CPU & frame-prep overhead reductions** — built on the upstream **VODKA `v0.7.7`** runtime with asynchronous queue submission offload, opt-in async present queue, scoped and coalesced barriers, per-thread affine allocator pools, striped page-watch tracking, indexed pending promotion, persistent DirectStorage decode caching, and a D3D12 background-processing disable toggle on gameplay devices.
 - **Native HUD & menu scaling fix** — avoids forcing 1080p UI scaling under the 6 GB VRAM guard so menus and pause screens remain crisp and properly sized.
 - **Isolated, SHA-256-verified updates** — checks only this repository's GitHub Releases (no external upstream mirror fallback) and verifies every download against `SHA256SUMS.txt` and matching launcher/runtime build stamps before installing.
 
@@ -55,7 +55,7 @@
    - Adjust presets on **Play** and optionally run **Prepare shaders** once before your first session.
    - Open **Settings → Game & Launcher → Launcher Language** to switch languages at any time.
 
-> **Upgrading from an existing install:** Your saves, settings, and shader cache live in your configured data/cache folders and stay untouched. Wait for the first launch after a driver or runtime update to refresh the pipeline cache.
+> **Upgrading from an existing install:** Your saves, settings, and shader cache live in your configured data/cache folders and stay untouched. Upgrading from a `v0.7.6`-based build triggers a one-time shader translation and pipeline refresh on first launch while reusing compatible cached driver blobs.
 
 ## Build from source
 

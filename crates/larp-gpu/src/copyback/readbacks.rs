@@ -447,6 +447,10 @@ pub(super) struct Copy {
 }
 
 impl Copy {
+    pub(super) fn source(&self) -> &ID3D12Resource {
+        &self.shadow.buffer
+    }
+
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
@@ -528,22 +532,32 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
-    if copies.is_empty() {
-        return;
-    }
+/// Records `copies` on `list` without emitting a barrier; caller must have
+/// already synchronized prior GPU writes to each [`Copy::source`] before
+/// `COPY_SOURCE`.
+pub(super) fn record_copies(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
     }
+}
+
+/// Records `copies` on `list`, behind what the submission's shaders wrote.
+pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    if copies.is_empty() {
+        return;
+    }
+    // SAFETY: an open list; `NULL` UAV barrier orders prior shader UAV writes.
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    }
+    record_copies(list, copies);
 }
 
 /// The list holding `copies` could not be recorded.

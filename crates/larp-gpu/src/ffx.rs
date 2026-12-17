@@ -26,6 +26,8 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (`ffx_api.h`).
+pub const DESC_TYPE_OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -227,6 +229,20 @@ pub struct BackendDx12 {
     pub header: Header,
     pub device: *mut c_void,
 }
+
+/// `ffxOverrideVersion` (`ffx_api.h`): chained to context creation to pin a
+/// provider version ID returned by [`versions`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<OverrideVersion>() == 0x18);
+    assert!(std::mem::offset_of!(OverrideVersion, version_id) == 0x10);
+};
 
 /// `ffxQueryDescGetVersions`.
 #[repr(C)]

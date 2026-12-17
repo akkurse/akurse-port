@@ -31,6 +31,9 @@ const UNIFORM_MIN_COST: u32 = 16;
 const UNIFORM_MIN_PURE_INSTS: usize = 10;
 const WAVE_SKIP_MIN_COST: u32 = 24;
 const WAVE_SKIP_MIN_PURE_INSTS: usize = 18;
+const PIXEL_WAVE_SKIP_MIN_COST: u32 = 28;
+const PIXEL_WAVE_SKIP_MIN_MEM_OPS: u32 = 4;
+const PIXEL_WAVE_SKIP_MIN_PURE_INSTS: usize = 24;
 const MAX_GROUP_SELECTS: usize = 16;
 const MAX_SCAN_BACK: usize = 192;
 const MAX_GATES_PER_SHADER: usize = 16;
@@ -91,6 +94,19 @@ pub(crate) fn pixel_wave_skip_enabled() -> bool {
     })
 }
 
+fn pixel_wave_skip_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PIXEL_WAVE_SKIP")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+            })
+    })
+}
+
 impl Module {
     pub(crate) fn guard_material_work(&mut self) {
         if !lighting_gates_enabled()
@@ -100,18 +116,31 @@ impl Module {
             return;
         }
         if self.pixel_stage && !pixel_wave_skip_enabled() {
-            return;
+            let allow_opt_in = super::pixel::wave_skip_enabled() && pixel_wave_skip_allowed();
+            if !allow_opt_in {
+                return;
+            }
         }
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
         // downstream screen-space derivatives or quad ops; disallow dynamic
-        // wave skipping in pixel stages until helper-independent demand is proven.
-        let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
+        // wave skipping in pixel stages unless `LARP_PIXEL_OPT` enables
+        // helper-lane-independent gating.
+        let pixel_dynamic = self.pixel_stage
+            && super::pixel::wave_skip_enabled()
+            && wave_fast_skip_enabled()
+            && pixel_wave_skip_allowed();
+        let allow_wave_skip = if self.pixel_stage {
+            pixel_dynamic
+        } else {
+            wave_fast_skip_enabled()
+        };
         let allow_loops = loop_lighting_gates_enabled();
-        let uniform_strict = self.wave_uniform_mode() == (true, true);
-        if !uniform_strict && !allow_wave_skip {
+        let allow_uniform =
+            self.wave_uniform_mode() == (true, true) && (!self.pixel_stage || pixel_wave_skip_enabled());
+        if !allow_uniform && !allow_wave_skip {
             return;
         }
-        self.guard_material_work_with(uniform_strict, allow_wave_skip, allow_loops);
+        self.guard_material_work_impl(allow_uniform, allow_wave_skip, allow_loops, pixel_dynamic);
     }
 
     pub(crate) fn guard_material_work_with(
@@ -120,7 +149,22 @@ impl Module {
         allow_wave_skip: bool,
         allow_loops: bool,
     ) {
-        let allow_wave_skip = allow_wave_skip && !self.pixel_stage;
+        self.guard_material_work_impl(allow_uniform, allow_wave_skip, allow_loops, false);
+    }
+
+    pub(super) fn guard_material_work_impl(
+        &mut self,
+        allow_uniform: bool,
+        allow_wave_skip: bool,
+        allow_loops: bool,
+        allow_pixel_dynamic: bool,
+    ) {
+        let pixel_dynamic = self.pixel_stage && allow_pixel_dynamic && allow_wave_skip;
+        let allow_wave_skip = if self.pixel_stage {
+            pixel_dynamic
+        } else {
+            allow_wave_skip
+        };
         if (!allow_uniform && !allow_wave_skip)
             || self.blocks.is_empty()
             || self.blocks.len() > MAX_BLOCKS_FOR_GATING
@@ -129,6 +173,7 @@ impl Module {
         }
         let facts = self.wave_uniformity();
         let effects = self.effects();
+        let helper_dep = pixel_dynamic.then(|| self.pixel_helper_dependent());
         let mut uses = vec![0usize; self.insts.len()];
         for block in &self.blocks {
             for &id in block.phis.iter().chain(&block.body) {
@@ -175,8 +220,15 @@ impl Module {
                 });
                 if types_ok {
                     let is_uniform = allow_uniform && facts.at(cond, b);
-                    if is_uniform || allow_wave_skip {
+                    let allow_dynamic = allow_wave_skip
+                        && !helper_dep.as_ref().is_some_and(|dep| {
+                            body[start..end]
+                                .iter()
+                                .any(|&id| dep.get(id as usize).copied().unwrap_or(true))
+                        });
+                    if is_uniform || allow_dynamic {
                         let dynamic_uniform = !is_uniform;
+                        let relax_pixel = pixel_dynamic && dynamic_uniform;
                         for take_true in [true, false] {
                             if let Some((moved, stats)) = self.private_material_arm(
                                 body,
@@ -184,6 +236,7 @@ impl Module {
                                 end,
                                 take_true,
                                 dynamic_uniform,
+                                relax_pixel,
                                 &uses,
                                 &effects,
                             ) {
@@ -216,7 +269,12 @@ impl Module {
     /// Returns `(cost, is_tex, is_mem)` if `id` is a side-effect-free,
     /// derivative-free, wave-independent operation safe to move into a
     /// guarded branch arm. Returns `None` for any disallowed operation.
-    fn safe_speculative_op(&self, id: u32, effects: &[Effect]) -> Option<(u32, bool, bool)> {
+    fn safe_speculative_op(
+        &self,
+        id: u32,
+        effects: &[Effect],
+        relax_pixel: bool,
+    ) -> Option<(u32, bool, bool)> {
         if matches!(self.class(effects, id), Effect::Writes | Effect::Lanes) {
             return None;
         }
@@ -230,6 +288,7 @@ impl Module {
                 if self.material_read(id).is_some()
                     || name.starts_with("dx.op.textureLoad.")
                     || name.starts_with("dx.op.sampleLevel.")
+                    || (relax_pixel && name.starts_with("dx.op.sampleGrad."))
                     || name.starts_with("dx.op.sampleCmpLevelZero.")
                     || name.starts_with("dx.op.textureGather.")
                     || name.starts_with("dx.op.textureGatherCmp.")
@@ -294,6 +353,33 @@ impl Module {
         }
     }
 
+    fn is_pixel_readonly_fence(&self, id: u32, effects: &[Effect]) -> bool {
+        if matches!(self.class(effects, id), Effect::Writes | Effect::Lanes) {
+            return false;
+        }
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let Some(short) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        short.starts_with("loadInput.")
+            || short.starts_with("evalSnapped.")
+            || short.starts_with("evalSampleIndex.")
+            || short.starts_with("evalCentroid.")
+            || short.starts_with("attributeAtVertex.")
+            || short.starts_with("sample.")
+            || short.starts_with("sampleBias.")
+            || short.starts_with("sampleCmp.")
+            || short == "calculateLOD"
+            || short.starts_with("calculateLOD.")
+            || (short.starts_with("unary.")
+                && args
+                    .first()
+                    .and_then(|&code| self.int_value(code))
+                    .is_some_and(|code| matches!(code, 83..=86)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn private_material_arm(
         &self,
@@ -302,6 +388,7 @@ impl Module {
         end: usize,
         take_true: bool,
         dynamic_uniform: bool,
+        relax_pixel: bool,
         uses: &[usize],
         effects: &[Effect],
     ) -> Option<(Vec<u32>, ConeStats)> {
@@ -331,9 +418,15 @@ impl Module {
         let mut tex_ops = 0u32;
         let mut mem_ops = 0u32;
         for &id in body[..start].iter().rev().take(MAX_SCAN_BACK) {
-            let Some((op_cost, is_tex, is_mem)) = self.safe_speculative_op(id, effects) else {
-                // Hard fence: never move loads or expressions across stores,
-                // barriers, wave ops, derivatives, or unknown calls.
+            let Some((op_cost, is_tex, is_mem)) =
+                self.safe_speculative_op(id, effects, relax_pixel)
+            else {
+                // In helper-independent pixel mode, skip past non-movable
+                // read-only calls (they stay in `b` before the branch) while
+                // still stopping at writes, barriers, lane ops, and unknowns.
+                if relax_pixel && self.is_pixel_readonly_fence(id, effects) {
+                    continue;
+                }
                 break;
             };
             // Only move instructions whose EVERY user in the entire function is
@@ -357,7 +450,12 @@ impl Module {
             mem_ops,
             insts: moved.len(),
         };
-        let worthwhile = if dynamic_uniform {
+        let worthwhile = if dynamic_uniform && relax_pixel {
+            stats.cost >= PIXEL_WAVE_SKIP_MIN_COST
+                && (stats.tex_ops >= 1
+                    || stats.mem_ops >= PIXEL_WAVE_SKIP_MIN_MEM_OPS
+                    || stats.insts >= PIXEL_WAVE_SKIP_MIN_PURE_INSTS)
+        } else if dynamic_uniform {
             stats.cost >= WAVE_SKIP_MIN_COST
                 && (stats.tex_ops >= 1
                     || stats.mem_ops >= 3

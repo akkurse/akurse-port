@@ -4,7 +4,7 @@
 
 ## Direct upstream bases
 
-- **VODKA** (`v0.7.6` baseline and ported upstream PRs), by **skuza** and contributors — GPL-3.0-or-later.
+- **VODKA** (`v0.7.7` baseline, commit `6a4f304a`, and ported upstream PRs), by **skuza** and contributors — GPL-3.0-or-later.
 - **AURA** (GTX 16xx / DXR 1.0 software ray-tracing, interior ambient lighting, and 6 GB VRAM workarounds), by **nogueiraaaabb** and contributors — GPL-3.0-or-later.
 - **LarpCity** (`git.larpcity.xyz/larpcity/larp`) and its contributors — GPL-3.0-or-later.
 - **VIctory**, by **Marvisak** and contributors — the original Xbox Series compatibility layer (GPL-3.0-or-later).
@@ -22,6 +22,7 @@
 - **Whiskey**, by **frizzynero** (`nerofrizzy`) — shader cache write fallback and opt-in sun-shadow tile packing.
 - **vodka-fw**, by **tomk134** (GPL-3.0-or-later) — camera prediction and mirrored-margin concepts for Frame Warp (see `docs/frame-warp.md`).
 - **vodka-gtx1660**, by **susanya27** — GTX 1660 inline recording buffer sizing inspiration.
+- **Clancy**, by **ka1qux** — shared shader translation manifest framework and BLAS compaction (via VODKA `v0.7.7`).
 - Individual upstream contributors credited in VODKA / AURA history: **KevinVenancio**, **oVolkra**, **wh0am-i**, **borxR**, **YCX81**, **CreativeNa**, **VGLALALA**, **geektechniquestudios**, **rinsrevenge**, **pLexiiCoGrapher**, **KurepaBoss**, **awages2017**, **brutalizer69**, **fantastic-candy**, **hodenbaer**, **PappyVanPoodle**, and everyone who filed bug reports, traces, and patches.
 
 ## Optional on-demand runtimes (not bundled)

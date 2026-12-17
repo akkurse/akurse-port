@@ -292,6 +292,8 @@ pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// `LowPrecisionPresent` (required whenever any `half` or `i16` is emitted).
+    pub const LOW_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -300,6 +302,8 @@ pub(crate) mod flags {
     pub const UAVS_64: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// `UseNativeLowPrecision` (SM 6.2+ native 16-bit types; pairs with `LOW_PRECISION`).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -349,6 +353,7 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
@@ -365,6 +370,7 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`TITLE_LIMIT`].
@@ -1020,6 +1026,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_turing_fast_math(fast_fp && super::lower::turing_fast_math());
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
@@ -1056,6 +1063,56 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            let fp16_stage = if self.mesh.is_none() && self.geometry.is_none() {
+                if self.pixel {
+                    Some(super::bitcode::fp16::Fp16Stage::Pixel)
+                } else if self.threads.is_some() {
+                    Some(super::bitcode::fp16::Fp16Stage::Compute)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(stage) = fp16_stage {
+                let level = self.m.fp16_level_for(stage);
+                if level != super::bitcode::fp16::Fp16Level::Off {
+                    let strict_out: Vec<u32> = self
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, el)| {
+                            matches!(el.kind, 3 | 4 | 5 | 6 | 7 | 14 | 17 | 18 | 19 | 20)
+                        })
+                        .map(|(id, _)| id as u32)
+                        .collect();
+                    let strict_in: Vec<u32> = self
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, el)| matches!(el.kind, 3 | 28))
+                        .map(|(id, _)| id as u32)
+                        .collect();
+                    let half_in: Vec<u32> = self
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, el)| el.half && el.comp == 9)
+                        .map(|(id, _)| id as u32)
+                        .collect();
+                    let cfg = super::bitcode::fp16::Fp16Config {
+                        level,
+                        pixel: self.pixel,
+                        strict_outputs: &strict_out,
+                        strict_inputs: &strict_in,
+                        half_inputs: &half_in,
+                    };
+                    if self.m.narrow_fp16(&cfg) {
+                        self.m.set_native_low_precision(true);
+                        self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+                    }
+                }
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1073,7 +1130,17 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
-            if self.can_recover_early_depth(&used) && early_depth_recover() {
+            if self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && passes & super::bitcode::opt::DEAD != 0
+                && super::bitcode::opt::pixel_strip_bary()
+                && self.m.strip_dead_barycentrics(&mut self.inputs)
+            {
+                self.flags &= !flags::BARYCENTRICS;
+            }
+            let ignore_abort = super::bitcode::opt::pixel_early_depth();
+            if self.can_recover_early_depth_with(&used, ignore_abort) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
@@ -1524,6 +1591,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::translator_facts().join_edges {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();
@@ -1576,6 +1646,11 @@ impl Shader {
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
         }
+        if self.flags & (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION)
+            == (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION)
+        {
+            features |= 0x4_0000;
+        }
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);
         let osg1 = program_signature(&self.outputs, false);
@@ -1610,9 +1685,22 @@ impl Shader {
 
     /// The user-data buffer's annotation carries its size, known only now.
     fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.can_recover_early_depth_with(used, false)
+    }
+
+    pub(crate) fn can_recover_early_depth_with(
+        &self,
+        used: &super::bitcode::opt::Usage,
+        ignore_loop_abort: bool,
+    ) -> bool {
+        let has_discard = if ignore_loop_abort {
+            used.non_abort_discard
+        } else {
+            used.discard
+        };
         self.pixel
             && !self.quad_mask
-            && !used.discard
+            && !has_discard
             && !used.uav_writes
             && !used.rovs
             && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))

@@ -1480,6 +1480,46 @@ thread_local! {
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Where the title keeps the address of the first buffer of the frame heap
+/// its constants come from; 0 in there until the title has laid the frame
+/// heaps out.
+static FRAME_HEAP_BUFFER: AtomicUsize = AtomicUsize::new(0);
+/// The longest a bind waits for the frame heaps.
+const FRAME_HEAPS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until `laid` holds, `most` at the longest; whether it does.
+fn wait_until(laid: impl Fn() -> bool, most: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !laid() {
+        if start.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+/// Holds a thread that binds a global block before the title has laid its
+/// frame heaps out. The loading picture is drawn on the render thread while
+/// another thread still sets the title up, with nothing of the title's
+/// between them: the bind takes its constants from a frame heap, and the
+/// title stops itself (a breakpoint) when the heap has no room, as one with
+/// no size has none. The set-up does not wait for the render thread; the
+/// bound is for a build where it would.
+fn frame_heaps_laid() {
+    let buffer = FRAME_HEAP_BUFFER.load(Ordering::Relaxed);
+    // SAFETY: an aligned global of the title's image, eight bytes; an
+    // acquire load, so that the heap's size and cursors, stored before it,
+    // are seen with it.
+    let laid = || unsafe { (*(buffer as *const AtomicUsize)).load(Ordering::Acquire) } != 0;
+    if buffer == 0 || laid() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let laid = wait_until(laid, FRAME_HEAPS_WAIT);
+    tracing::info!(laid, ms = start.elapsed().as_millis() as u64, "global tables: a bind waited for the title's frame heaps");
+}
+
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
 /// one thread at a time in it while the block's byte says its table is not
@@ -1507,6 +1547,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    frame_heaps_laid();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1549,10 +1590,14 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 /// from it meanwhile. Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
-    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(tables) = hooks.and_then(|h| h.global_tables) else {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
+    if let Some(f) = hooks.and_then(|h| h.heap_events).map(|e| e.frame_heaps) {
+        FRAME_HEAP_BUFFER.store(base + f.buffers + f.buffer_stride * f.written_back[0], Ordering::Relaxed);
+    }
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [
@@ -2404,6 +2449,280 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
+}
+
+// @0-afk620 #2700, adapted from @sanleesam #3217. Opt-in only. The
+// reserve assumes this is the sole grower and resets do not race appends.
+// Skipping also omits the flag at +0x33 and processing at +0x4f2ab60.
+// Both known callers ignore the return. This cannot repair prior damage.
+pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
+    if std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        instance_list::install(hash, base, size_of_image);
+    }
+}
+
+mod instance_list {
+    use super::{AtomicU64, AtomicUsize, Ordering};
+    use larp_game::hooks::InstanceList;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(list.add.rva)?;
+            let first = base.checked_add(list.first)?;
+            let end_at = base.checked_add(list.end_at)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0 || add.checked_add(list.add.entry.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE) || capacity != CAPACITY || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self { add, first, end_at, last })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self { first, last, end_at, .. } = self;
+            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
+                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|&next| next <= PERMITS)
+            }).map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout, active: &AtomicUsize, cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize, instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        }).is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
+            tracing::warn!(
+                ?reason, capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else { return 0 };
+        // SAFETY: the loader published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
+        forward(layout, &ACTIVE, || {
+            // SAFETY: exact image, checked bounds and alignment. The cursor
+            // is a pointer-sized atomic, sampled only while holding a permit.
+            unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
+        }, |arg| original(arg), instance).unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(hash: &str, base: usize, size: usize) {
+        let Some(list) = larp_game::hooks::hooks(hash).and_then(|h| h.instance_list) else {
+            tracing::warn!("instance list: no guard for this build");
+            return;
+        };
+        let Some(layout) = Layout::checked(base, size, list) else {
+            tracing::warn!("instance list: invalid image layout");
+            return;
+        };
+        // SAFETY: the full hash names this entry and its entire range is in the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
+        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: before title threads start, with the layout published before
+        // the loader's release store. The loader compares the bytes again.
+        match unsafe {
+            larp_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
+        } {
+            Ok(()) => tracing::info!("instance list: enabled guard with {PERMITS} reserved records"),
+            Err(e) => tracing::warn!("instance list: guard unavailable ({e})"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        const BASE: usize = 0x7ffd1ea40000;
+        const SIZE: usize = 0x957_f178;
+
+        fn list() -> InstanceList {
+            larp_game::hooks::hooks(HASH).unwrap().instance_list.unwrap()
+        }
+
+        #[test]
+        fn only_the_checked_span_and_full_entry_are_accepted() {
+            let l = list();
+            let layout = Layout::checked(BASE, SIZE, l).unwrap();
+            assert_eq!(layout.first, 0x7ffd27e4bff0);
+            assert_eq!(layout.last, 0x7ffd27fbd170);
+            assert_eq!(layout.end_at, 0x7ffd27fbf170);
+            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
+            for (base, size) in [(0, SIZE), (BASE + 1, SIZE), (BASE, SIZE - 1), (usize::MAX - 7, SIZE)] {
+                assert!(Layout::checked(base, size, l).is_none());
+            }
+            for first in [0, l.end_at + 32, l.end_at - 32, l.first + 8, l.first - 32, usize::MAX] {
+                assert!(Layout::checked(BASE, SIZE, InstanceList { first, ..l }).is_none());
+            }
+            for rva in [SIZE - 7, usize::MAX] {
+                let mut bad = l;
+                bad.add.rva = rva;
+                assert!(Layout::checked(BASE, SIZE, bad).is_none());
+            }
+            let mut bad = l;
+            bad.end_at = usize::MAX;
+            assert!(Layout::checked(BASE, SIZE, bad).is_none());
+        }
+
+        #[test]
+        fn mismatched_code_is_left_alone() {
+            let entry = [0_u64; 1];
+            let base = entry.as_ptr() as usize - list().add.rva;
+            install(HASH, base, SIZE);
+            assert!(LAYOUT.get().is_none());
+            assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+            assert_eq!(entry, [0]);
+        }
+
+        #[test]
+        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
+            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
+            let Layout { first, last, end_at, .. } = layout;
+            let active = AtomicUsize::new(0);
+            for end in [0, 0x2_6728_2200, first - 32, first - 1, first + 1, last - 1,
+                last + 1, end_at + 32, usize::MAX, last, last + 32, end_at] {
+                let cursor = AtomicUsize::new(end);
+                let mut instance = 42;
+                let mut record = 7;
+                let result = forward(layout, &active, || cursor.load(Ordering::Relaxed), |_| {
+                    cursor.store(0, Ordering::Relaxed);
+                    instance = 0;
+                    record = 0;
+                    1
+                }, 123);
+                let expected = if [last, last + 32, end_at].contains(&end) { Refusal::Capacity } else { Refusal::Cursor };
+                assert_eq!(result, Err(expected));
+                assert_eq!(result.unwrap_or_else(refused), 0);
+                assert_eq!((cursor.load(Ordering::Relaxed), instance, record), (end, 42, 7));
+                assert_eq!(active.load(Ordering::Relaxed), 0);
+            }
+            for end in [first, first + 32, last - 32, first] {
+                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
+            }
+        }
+
+        #[test]
+        fn permits_precede_cursor_load_and_span_recursive_calls() {
+            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
+            let active = AtomicUsize::new(0);
+            let held: Vec<_> = (0..PERMITS).map(|_| Permit::take(&active).unwrap()).collect();
+            for _ in 0..2 {
+                assert_eq!(forward(layout, &active, || panic!(), |_| panic!(), 0), Err(Refusal::Permit));
+            }
+            drop(held);
+            let result = forward(layout, &active, || layout.first, |arg| {
+                assert_eq!(active.load(Ordering::Relaxed), 1);
+                forward(layout, &active, || layout.first, |inner| {
+                    assert_eq!(active.load(Ordering::Relaxed), 2);
+                    inner
+                }, arg).unwrap()
+            }, usize::MAX);
+            assert_eq!(result, Ok(usize::MAX));
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            active.store(usize::MAX, Ordering::Relaxed);
+            assert!(Permit::take(&active).is_err());
+        }
+
+        #[test]
+        fn log_first_drop_then_at_most_once_per_second() {
+            let next = AtomicU64::new(0);
+            assert!(log_due(&next, 0));
+            assert!(!log_due(&next, 0));
+            assert!(!log_due(&next, 999));
+            assert!(log_due(&next, 1000));
+            assert!(!log_due(&next, 1999));
+        }
+    }
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.
@@ -3350,5 +3669,36 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_bind_waits_for_the_frame_heaps_and_not_for_ever() {
+        let heap = AtomicUsize::new(0);
+        let laid = || heap.load(Ordering::Acquire) != 0;
+        assert!(!wait_until(laid, Duration::from_millis(5)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                heap.store(1, Ordering::Release);
+            });
+            assert!(wait_until(laid, Duration::from_secs(10)));
+        });
+    }
+
+    #[test]
+    fn binds_go_through_once_the_frame_heaps_are_laid_out() {
+        frame_heaps_laid(); // no table for the build: nothing to wait for
+        let buffer = AtomicUsize::new(0x1000);
+        FRAME_HEAP_BUFFER.store(std::ptr::from_ref(&buffer) as usize, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        frame_heaps_laid();
+        FRAME_HEAP_BUFFER.store(0, Ordering::Relaxed);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

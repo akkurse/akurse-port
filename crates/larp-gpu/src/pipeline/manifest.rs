@@ -65,6 +65,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DATA_DIR",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
+    "LARP_LOADED_DETILE",
+    "LARP_SDL",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -106,6 +108,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
     "LARP_DEFER_CLOSE",
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
@@ -123,6 +126,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
+    "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
+    "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
+    "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
     "LARP_ALLOCATOR_PER_LIST",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -192,6 +198,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
+    "LARP_INSTANCE_LIST_GUARD",
+    "LARP_NR_DIRECT_LEGACY",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
@@ -216,11 +224,24 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ARENA_KEEP",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
+    "LARP_ASYNC_PRELUDE_SPLIT",
+    "LARP_CARD_CLOCK",
     "LARP_HEAP_DIRECT",
+    "LARP_HEAP_SCATTER",
+    "LARP_HEAP_GAP",
+    "LARP_DSTORAGE_STORE_ZLIB",
+    "LARP_DSTORAGE_ZLIB_CAP_MB",
+    "LARP_INFLATE",
+    "LARP_DSTORAGE_CACHE_CHECK",
+    "LARP_STAGED_MEMO",
+    "LARP_TRANSIENT_TABLE_CACHE",
+    "LARP_BUNDLE_RECORD_CACHE",
+    "LARP_DSP_SIMD",
     "LARP_OBJECT_DIRECT",
     "LARP_BARRIER_MERGE",
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
+    "LARP_COALESCE_MIXED_BARRIERS",
     "LARP_STRIPED_SWEEP",
     "LARP_VIEW_STRIPES",
     "LARP_UPLOAD_TAILS",
@@ -246,6 +267,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "LARP_DISABLE_ECOQOS",
     "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_HEAP_PASS_DEFER_WAIT",
+    "LARP_ENTRY_BUSY_DIRECT",
     "LARP_TEXEVENT_THREADS",
     "LARP_XMA_SIMD",
     "LARP_SUBRENDER_LPT",
@@ -263,6 +286,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_P11_SPLIT",
     "LARP_P11_SCENE_UAV",
     "LARP_RT_PHASE_BOOST",
+    "LARP_RT_COMPACT_PREBUILT",
+    "LARP_RT_COMPACT_MOST",
+    "LARP_RT_SLAB_HEAPS",
     // AURA runtime-only tuning, memory-pressure, ambient GI stand-in and SDR
     // tone knobs: none alter translated shaders or PSO blobs, and keeping them
     // out preserves warm-manifest reuse between offline balanced preparation
@@ -283,8 +309,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_INIT",
     "LARP_ALIAS_LET_GO",
     "LARP_RESIDENCY_ALIAS_POOL",
-    "LARP_PLACE_MOVE",
     "LARP_PLACE_CAP_MB",
+    "LARP_UPSCALER_ROOM_MB",
     // FSR/XeSS upscaler tuning and dynamic-sampler LOD-bias floor (never used
     // in root-signature static samplers, translated shaders, or PSO blobs).
     "LARP_FSR_VELOCITY_FACTOR",
@@ -310,7 +336,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SMALL_TEX_4K",
     "LARP_SKIP_DOF_COMPOSITE",
     "LARP_TWIN_EVICT",
-    "LARP_HEAP_SCATTER",
     "LARP_COALESCE_SENDS",
     "LARP_COPY_ON_GRAPHICS",
     "LARP_COPY_SINGLE_DRAIN",
@@ -319,6 +344,46 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TWIN_VERSIONING",
     "LARP_TWIN_STRIPS",
     "LARP_PLANE_RANGES",
+    "LARP_LAZY_PRELOAD_SHADOW",
+    // AKURSE v2.0 Stage A runtime-only switches (sorted, deduplicated; none alter
+    // translated shaders or PSO blobs; consolidated per v2-patches/SERIES.txt).
+    "LARP_AMBIENT_AO",
+    "LARP_AMBIENT_BOUNCE",
+    "LARP_AMBIENT_HEMI",
+    "LARP_AMBIENT_SHADE_LIFT",
+    "LARP_AMBIENT_V2",
+    "LARP_BARRIER_OPT",
+    "LARP_CARD_CONST_NO_WAR",
+    "LARP_FRAME_SPIN_US",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_VERSION",
+    "LARP_LATE_MOST",
+    "LARP_ONE_QUEUE",
+    "LARP_PRESENT_QUEUE",
+    "LARP_PRESENT_SETS",
+    "LARP_RDNA1_AMBIENT_SKY",
+    "LARP_SDR_TONE_LIFT",
+    "LARP_SDR_TONE_V2",
+    "LARP_THROTTLE_DRAWS",
+    "LARP_THROTTLE_SHADERS",
+    "LARP_TWIN_HOT_KEEP",
+    "LARP_TWIN_IDLE_MS",
+    "LARP_VRS",
+    "LARP_VRS_DEPTH",
+    "LARP_VRS_FOVEA",
+    "LARP_VRS_HALO",
+    "LARP_VRS_LOCK_CENTER",
+    "LARP_VRS_MAX_RATE",
+    "LARP_VRS_MAX_RES",
+    "LARP_VRS_MIN_RES",
+    "LARP_VRS_MODE",
+    "LARP_VRS_POST",
+    "LARP_VRS_SHADER_DIR",
+    "LARP_VRS_SKIP_DISCARD",
+    "LARP_VRS_SKIP_IMAGE_STORE",
+    "LARP_VRS_SKIP_PS",
+    "LARP_VRS_THRESH",
+    "LARP_VSYNC_INTERVAL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -389,6 +454,7 @@ pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 type Entries = HashMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
+    generation: u64,
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
@@ -433,8 +499,15 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
+    if crate::host::host().is_none() || !crate::shader_cache::check_warm_index() {
+        return;
+    }
+    let generation = larp_shader::emit::settings_generation();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(dir, identity, mode);
+    if generation != loaded.generation || !crate::shader_cache::check_warm_index() {
+        return;
+    }
     let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
@@ -485,12 +558,26 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
         Err(reason) => (Entries::new(), reason),
     };
     let state = RwLock::new(State { entries, dirty: false });
-    (Loaded { mode, path, identity, state, trimmed: Once::new() }, found)
+    let loaded = Loaded {
+        generation: larp_shader::emit::settings_generation(),
+        mode,
+        path,
+        identity,
+        state,
+        trimmed: Once::new(),
+    };
+    (loaded, found)
+}
+
+fn active() -> Option<&'static Loaded> {
+    MANIFEST.get().filter(|loaded| {
+        loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
+    })
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
-    MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+    active().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -500,7 +587,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 
 /// Keep the manifest's binary name for the in-memory blob index.
 pub(super) fn expected_id(key: &str) -> Option<[u8; 16]> {
-    let loaded = MANIFEST.get()?;
+    let loaded = active()?;
     let key = hex16(key)?;
     state(loaded).entries.get(&key).copied()
 }
@@ -512,7 +599,7 @@ pub(super) fn expected_id(key: &str) -> Option<[u8; 16]> {
 /// kept either, and drops the key's entry: a later run never reads that blob,
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
-    let Some(loaded) = MANIFEST.get() else { return };
+    let Some(loaded) = active() else { return };
     let mut state = state_mut(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
@@ -535,7 +622,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+    let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
     let mut state = state_mut(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
@@ -563,14 +650,14 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// An executable change can rebuild the manifest entirely from existing
 /// blobs. Neither new blob writes nor new title creations are required.
 pub(super) fn waiting() -> bool {
-    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+    active().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    flush_loaded(MANIFEST.get()?)
+    flush_loaded(active()?)
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
@@ -829,38 +916,12 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    crate::shader_cache::translation_settings()
 }
 
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-    hash.update(&float_bits.to_le_bytes());
-    crate::shader_cache::hash_amd_settings(&mut hash);
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
+#[cfg(test)]
+fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> [u8; 32] {
+    larp_shader::emit::settings_hash(settings)
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -920,8 +981,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-        // translation_settings_for already hashes the selected pass mask.
-        // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
+        // Shared translation settings include the override and the selected mask.
         && key != "LARP_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -979,9 +1039,15 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        let settings = larp_shader::emit::effective_settings();
+        let with_bits = |bits| {
+            let mut copy = settings.clone();
+            copy.float_bits = bits;
+            translation_settings_for(&copy)
+        };
+        assert_ne!(with_bits(0), with_bits(1));
+        assert_ne!(with_bits(1), with_bits(0b111));
+        assert_eq!(with_bits(0b101), with_bits(0b101));
     }
 
     #[test]
@@ -1018,6 +1084,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
@@ -1058,6 +1125,7 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
+            "LARP_LOADED_DETILE", "LARP_SDL",
             "LARP_HDR", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
             "LARP_DISPLAY_MODE", "LARP_RESOLUTION", "LARP_ULTRAWIDE",
             "LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_SHARPENER", "LARP_SHARPENING",
@@ -1092,6 +1160,10 @@ mod tests {
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH", "LARP_STREAMLINE_DIR", "LARP_DLSS_INT8_DIR", "LARP_LATEWARP_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
+            "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
+            "LARP_DSTORAGE_STORE_ZLIB", "LARP_DSTORAGE_ZLIB_CAP_MB", "LARP_INFLATE", "LARP_DSTORAGE_CACHE_CHECK",
+            "LARP_STAGED_MEMO", "LARP_TRANSIENT_TABLE_CACHE", "LARP_BUNDLE_RECORD_CACHE", "LARP_DSP_SIMD", "LARP_COALESCE_MIXED_BARRIERS",
             "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
             "LARP_SUBRENDER_LPT", "LARP_SUBRENDER_FAST_POP", "LARP_SUBRENDER_A2_FIRST",
             "LARP_SUBRENDER_BOOST_PRIORITY",
@@ -1100,20 +1172,30 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_P11_SCENE_UAV", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_RDNA1_AMBIENT", "LARP_RDNA1_AMBIENT_QUALITY", "LARP_RDNA1_AMBIENT_SHADE",
             "LARP_RDNA1_AMBIENT_REFLECT", "LARP_RDNA1_AMBIENT_ALPHA", "LARP_RDNA1_AMBIENT_AIR",
             "LARP_RDNA1_AMBIENT_MOST",
             "LARP_SDR_TONE", "LARP_STREAM_KEEP_SMALL", "LARP_CARD_OVER_MOST", "LARP_DYN_LOD",
             "LARP_EVEN_PACE", "LARP_RT_STUB_PREBUILD", "LARP_ALIAS_INIT", "LARP_ALIAS_LET_GO",
-            "LARP_RESIDENCY_ALIAS_POOL", "LARP_PLACE_MOVE", "LARP_PLACE_CAP_MB",
+            "LARP_RESIDENCY_ALIAS_POOL", "LARP_PLACE_MOVE", "LARP_PLACE_CAP_MB", "LARP_UPSCALER_ROOM_MB",
             "LARP_FSR_VELOCITY_FACTOR", "LARP_FSR_REACTIVENESS_SCALE", "LARP_FSR_SHADING_CHANGE_SCALE",
             "LARP_FSR_ACCUMULATION_ADDED", "LARP_FSR_MIN_DISOCCLUSION_ACCUM",
             "LARP_XESS_RESPONSIVE_MASK", "LARP_XESS_MAX_RESPONSIVE", "LARP_MIP_BIAS_MIN",
             "LARP_SOFT_RT_NO_MEMORY", "LARP_REFLEX_FSRFG", "LARP_UI_1080P", "LARP_SUBMIT_AHEAD_THIN",
             "LARP_VRAM_CENSUS", "LARP_PLACED_TEX_EVICT", "LARP_SHADOW_DEMOTE_COLD", "LARP_SHADOW_EVICT_UPLOADED", "LARP_CARD_COPIES_MB", "LARP_SMALL_TEX_4K",
-            "LARP_SKIP_DOF_COMPOSITE", "LARP_TWIN_EVICT", "LARP_HEAP_SCATTER", "LARP_COALESCE_SENDS", "LARP_COPY_ON_GRAPHICS", "LARP_COPY_SINGLE_DRAIN", "LARP_SHADOW_DEMOTE_UPLOADED_L0",
+            "LARP_SKIP_DOF_COMPOSITE", "LARP_TWIN_EVICT", "LARP_COALESCE_SENDS", "LARP_COPY_ON_GRAPHICS", "LARP_COPY_SINGLE_DRAIN", "LARP_SHADOW_DEMOTE_UPLOADED_L0",
             "LARP_BUFOBJ_DIRTY", "LARP_TWIN_VERSIONING", "LARP_TWIN_STRIPS", "LARP_PLANE_RANGES",
-            "LARP_XMEM_SMALL_ARENA",
+            "LARP_XMEM_SMALL_ARENA", "LARP_LAZY_PRELOAD_SHADOW",
+            // AKURSE v2.0 Stage A runtime-only switches (consolidated).
+            "LARP_AMBIENT_AO", "LARP_AMBIENT_BOUNCE", "LARP_AMBIENT_HEMI", "LARP_AMBIENT_SHADE_LIFT", "LARP_AMBIENT_V2",
+            "LARP_BARRIER_OPT", "LARP_CARD_CONST_NO_WAR", "LARP_FRAME_SPIN_US", "LARP_FSR_AUTO_EXPOSURE",
+            "LARP_FSR_VERSION", "LARP_LATE_MOST", "LARP_ONE_QUEUE", "LARP_PRESENT_QUEUE", "LARP_PRESENT_SETS",
+            "LARP_RDNA1_AMBIENT_SKY", "LARP_SDR_TONE_LIFT", "LARP_SDR_TONE_V2", "LARP_THROTTLE_DRAWS",
+            "LARP_THROTTLE_SHADERS", "LARP_TWIN_HOT_KEEP", "LARP_TWIN_IDLE_MS", "LARP_VRS", "LARP_VRS_DEPTH",
+            "LARP_VRS_FOVEA", "LARP_VRS_HALO", "LARP_VRS_LOCK_CENTER", "LARP_VRS_MAX_RATE", "LARP_VRS_MAX_RES",
+            "LARP_VRS_MIN_RES", "LARP_VRS_MODE", "LARP_VRS_POST", "LARP_VRS_SHADER_DIR", "LARP_VRS_SKIP_DISCARD",
+            "LARP_VRS_SKIP_IMAGE_STORE", "LARP_VRS_SKIP_PS", "LARP_VRS_THRESH", "LARP_VSYNC_INTERVAL",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1130,6 +1212,106 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn ambient_v2_knobs_reuse_warm_manifest_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let with = |key: &str, value: &str| {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            decode(&bytes, &changed.identity())
+        };
+        for key in [
+            "LARP_AMBIENT_V2",
+            "LARP_AMBIENT_SHADE_LIFT",
+            "LARP_AMBIENT_AO",
+            "LARP_AMBIENT_BOUNCE",
+            "LARP_AMBIENT_HEMI",
+        ] {
+            let entries = with(key, "1").unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        assert!(with("larp_ambient_v2", "1").is_some());
+        assert!(with("LARP_AMBIENT_UNKNOWN", "1").is_none());
+    }
+
+    #[test]
+    fn throttle_knobs_reuse_warm_manifest_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_THROTTLE_SHADERS", "940c2635dc1312f4:2,2dc364df5d3278b8:2"),
+            ("larp_throttle_shaders", "0908c3a85098c08c:4:1"),
+            ("LARP_THROTTLE_DRAWS", "456f02b52910aabc:2"),
+            ("larp_throttle_draws", "456f02b52910aabc:3:2"),
+        ] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &changed.identity())
+                .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn runtime_guards_and_splits_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_INSTANCE_LIST_GUARD", "LARP_NR_DIRECT_LEGACY",
+            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
+        ] {
+            for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
+                for value in ["0", "1"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+        assert!(affects_blobs(OsStr::new("LARP_MFG_UNLOCKER")));
+    }
+
+    #[test]
+    fn nonrt_vram_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
+            "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
+            "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
+        ] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)));
+                for value in ["0", "1", "auto", "dry", "16", "768"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rt_memory_settings_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS"] {
+            assert!(!affects_blobs(OsStr::new(key)));
+            for value in ["0", "1", "256"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
         }
     }
 
