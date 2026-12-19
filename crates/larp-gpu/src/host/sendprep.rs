@@ -149,6 +149,10 @@ const N: usize = 23;
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn order_violations() -> u64 {
+    TOTAL[ORDER_BAD].load(Relaxed)
+}
+
 fn add(i: usize, n: u64) {
     TOTAL[i].fetch_add(n, Relaxed);
 }
@@ -205,13 +209,13 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(
+fn summarize(
+    s: &mut Summary,
     list: This,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
-) -> (usize, Summary) {
+) -> usize {
     use super::Step;
-    let mut s = Summary::default();
     let mut count = 0;
     for h in crate::list::host_lists_of(list) {
         count += 1;
@@ -266,40 +270,31 @@ fn summary(
             }
         }
     }
-    (count, s)
+    count
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
 #[derive(Default)]
 struct Prefix {
-    skip_reads: bool,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
 }
 
 impl Prefix {
-    // Only a later title write can consult the joined prefix reads. The
-    // planner's suffix only shrinks, so check the largest possible tail
-    // once. Unknown writes (`run`) are still rejected by `rest_reason` / `after_runs`.
-    fn for_tail(tail: &[Summary]) -> Self {
-        Self {
-            skip_reads: tail.iter().all(|s| s.title_writes.is_empty()),
-            ..Self::default()
-        }
+    fn take(&mut self, summaries: &[Summary], need_reads: bool) {
+        self.take_including(summaries, need_reads, std::iter::empty);
     }
 
-    fn take(&mut self, summaries: &[Summary]) {
-        self.take_including(summaries, std::iter::empty);
-    }
-
-    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl FnOnce() -> I)
+    fn take_including<I>(&mut self, summaries: &[Summary], need_reads: bool, extra: impl FnOnce() -> I)
     where
         I: Iterator<Item = (usize, usize, usize)>,
     {
         let writes = summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
         super::join_writes(&mut self.written, &mut self.by_copy, writes);
-        if self.skip_reads {
+        // Once the suffix has no title writes, no later cut can need
+        // the prefix's reads. Refresh-heavy lists can have thousands.
+        if !need_reads {
             return;
         }
         super::join_ranges(
@@ -373,6 +368,7 @@ struct PlanScratch {
     seen: super::FastSet<This>,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
+    summaries: Vec<Summary>,
 }
 
 impl PlanScratch {
@@ -381,6 +377,22 @@ impl PlanScratch {
         self.seen.reuse();
         self.written.reuse();
         self.by_copy.reuse();
+        // The nested allocations share one retention budget. No host
+        // leases or texture references survive planning.
+        let mut bytes = self.summaries.capacity() * size_of::<Summary>();
+        for s in &mut self.summaries {
+            bytes += s.reads.capacity() * size_of::<(usize, usize, usize, u8)>()
+                + s.writes.capacity() * size_of::<(usize, usize, usize)>()
+                + s.title_writes.capacity() * size_of::<(usize, usize)>();
+            s.weight = 0;
+            s.run = false;
+            s.reads.clear();
+            s.writes.clear();
+            s.title_writes.clear();
+        }
+        if bytes > super::KEEP_BYTES {
+            self.summaries = Vec::new();
+        }
     }
 }
 
@@ -431,7 +443,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
 }
 
 fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
-    let PlanScratch { seen, written, by_copy } = scratch;
+    let PlanScratch { seen, written, by_copy, summaries } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan {
@@ -447,23 +459,34 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         by_copy.extend_from_slice(&line.by_copy);
     }
     let mut textures = TextureWrites::new();
-    let (counts, sums): (Vec<_>, Vec<_>) = lists.iter().map(|&list| {
-        let (count, mut summary) = summary(list, Some((written, by_copy)), &mut textures);
+    if summaries.len() < lists.len() {
+        summaries.resize_with(lists.len(), Summary::default);
+    }
+    let sums = &mut summaries[..lists.len()];
+    let report = mode() == REPORT;
+    let mut counts = Vec::new();
+    for (&list, summary) in lists.iter().zip(sums.iter_mut()) {
+        let count = summarize(summary, list, Some((written, by_copy)), &mut textures);
+        if report {
+            counts.push(count);
+        }
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
-        (count, summary)
-    }).unzip();
+    }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
+    let cuts = cut_bounds_with(sums, parts(), threshold, || {
         crate::copyback::buffers::will_copy(&textures)
     });
     Plan {
         cuts,
         hosts: counts,
         #[cfg(feature = "diagnostics")]
-        summaries: sums,
+        summaries: {
+            summaries.truncate(lists.len());
+            std::mem::take(summaries)
+        },
     }
 }
 
@@ -501,8 +524,9 @@ fn cut_bounds_with(
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
     let mut weight = 0u64;
-    let mut prefix = Prefix::for_tail(sums.get(1..).unwrap_or_default());
+    let mut prefix = Prefix::default();
     let mut covered = 0;
+    let last_title_write = sums.iter().rposition(|s| !s.title_writes.is_empty());
     let mut tries = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
@@ -517,7 +541,9 @@ fn cut_bounds_with(
         let reason = if j < after_runs {
             Some(CUT_RUN)
         } else {
-            prefix.take(&sums[covered..j]);
+            // Once the suffix has no title writes, no later cut can need
+            // the prefix's reads. Reads stay joined through `covered`.
+            prefix.take(&sums[covered..j], last_title_write.is_some_and(|i| i >= j));
             covered = j;
             range_reason(&prefix, &sums[j..])
         };
@@ -567,10 +593,10 @@ struct Call {
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
-    sends: Vec<Instant>,
+    sends: smallvec::SmallVec<[Instant; 3]>,
     /// The submission under way: its start, and each run's preparation's end.
     begun: Option<Instant>,
-    prepared: Vec<Instant>,
+    prepared: smallvec::SmallVec<[Instant; 2]>,
 }
 
 thread_local! {
@@ -649,9 +675,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                     run_ends,
                     group: 0,
                     last_sent: None,
-                    sends: Vec::new(),
+                    sends: smallvec::SmallVec::new(),
                     begun: None,
-                    prepared: Vec::new(),
+                    prepared: smallvec::SmallVec::new(),
                 })
             });
         } else {
@@ -671,9 +697,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             run_ends: Vec::new(),
             group: 0,
             last_sent: None,
-            sends: Vec::new(),
+            sends: smallvec::SmallVec::new(),
             begun: None,
-            prepared: Vec::new(),
+            prepared: smallvec::SmallVec::new(),
         })
     });
     for g in 0..groups {
@@ -719,7 +745,14 @@ pub(super) fn prepared() {
     }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
-            call.prepared.push(Instant::now());
+            // Live reporting only consumes the first and last timestamps.
+            // Report mode needs each run to reconstruct hypothetical cuts.
+            let now = Instant::now();
+            if call.mode == LIVE && call.prepared.len() == 2 {
+                call.prepared[1] = now;
+            } else {
+                call.prepared.push(now);
+            }
         }
     });
 }
@@ -806,8 +839,9 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
     if rest.is_empty() {
         return;
     }
-    let mut p = Prefix::for_tail(rest);
-    p.take_including(&call.summaries[call.bounds[g]..end], || {
+    let mut p = Prefix::default();
+    let need_reads = rest.iter().any(|s| !s.title_writes.is_empty());
+    p.take_including(&call.summaries[call.bounds[g]..end], need_reads, || {
         super::flight_writes(&sent.back, &sent.backs, &sent.closed)
     });
     if let Some(why) = rest_reason(&p, rest) {
@@ -966,6 +1000,13 @@ mod tests {
         let mut scratch = PlanScratch::default();
         let list: This = std::ptr::dangling();
         assert_eq!(plan_in(&[list, list], 512, &mut scratch).cuts, Cuts::Fallback);
+        scratch.summaries.push(Summary {
+            weight: 1024,
+            run: true,
+            reads: vec![(0, 1, 2, K_FILL)],
+            writes: vec![(0, 2, 3)],
+            title_writes: vec![(3, 4)],
+        });
         scratch.written.push((10, 20));
         scratch.by_copy.push((1, 10, 20));
         let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
@@ -973,6 +1014,21 @@ mod tests {
         assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
         assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
         assert!(scratch.seen.insert(list));
+        let s = &scratch.summaries[0];
+        assert!(!s.run && s.weight == 0);
+        assert!(s.reads.is_empty() && s.writes.is_empty() && s.title_writes.is_empty());
+        assert!(s.reads.capacity() > 0);
+    }
+
+    #[test]
+    fn prefix_reads_cover_later_title_writes_and_can_stop_after_the_last_writer() {
+        let mut lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        lists[0].reads.push((0, 10, 15, K_FILL));
+        lists[2].title_writes.push((14, 20));
+        assert_eq!(cut_bounds(&lists, 3), [0, 3, 4]);
+        lists[2].writes.push((0, 14, 20));
+        lists[3].reads.push((0, 19, 22, K_HOST));
+        assert_eq!(cut_bounds(&lists, 3), [0, 4]);
     }
 
     #[test]
@@ -981,7 +1037,7 @@ mod tests {
         prefix.take(&[Summary {
             writes: vec![(3, 10, 20), (3, 20, 30), (8, 30, 30)],
             ..Summary::default()
-        }]);
+        }], true);
         assert_eq!(prefix.written, [(10, 30)]);
         assert!(!meets_other(&prefix, 3, 10, 30));
         let actual = vec![(0, 25, 45), (9, 80, 90), (7, 42, 42)];
@@ -990,9 +1046,10 @@ mod tests {
                 writes: vec![(9, 90, 95)],
                 ..Summary::default()
             }],
+            true,
             || actual.into_iter(),
         );
-        prefix.take(&[Summary::default()]);
+        prefix.take(&[Summary::default()], true);
         assert_eq!(prefix.written, [(10, 45), (80, 95)]);
         assert_eq!(prefix.by_copy, [(0, 25, 45), (3, 10, 30), (9, 80, 95)]);
         assert!(meets_other(&prefix, 3, 25, 26));
@@ -1019,15 +1076,15 @@ mod tests {
             ..Summary::default()
         };
         let rest = [Summary { reads: vec![(2, 35, 45, K_REFRESH)], ..Summary::default() }];
-        let mut prefix = Prefix::for_tail(&rest);
-        prefix.take(std::slice::from_ref(&head));
+        let mut prefix = Prefix::default();
+        prefix.take(std::slice::from_ref(&head), false);
         assert_eq!(prefix.read.capacity(), 0);
         assert_eq!(rest_reason(&prefix, &rest), Some(CUT_READ_REFRESH));
 
         let tail = [Summary::default(), Summary { title_writes: vec![(19, 22)], ..Summary::default() }];
-        let mut prefix = Prefix::for_tail(&tail);
-        prefix.take(&[head]);
-        prefix.take(&tail[..1]);
+        let mut prefix = Prefix::default();
+        prefix.take(&[head], true);
+        prefix.take(&tail[..1], true);
         assert_eq!(rest_reason(&prefix, &tail[1..]), Some(CUT_TITLE_WRITE));
     }
 
@@ -1036,7 +1093,8 @@ mod tests {
         let null = std::ptr::null();
         let mut textures = TextureWrites::new();
         assert_eq!(quick_weight(&[null, null], 1), 0);
-        let (count, summary) = summary(null, None, &mut textures);
+        let mut summary = Summary::default();
+        let count = summarize(&mut summary, null, None, &mut textures);
         assert_eq!((count, summary.weight), (0, 0));
         assert!(textures.is_empty());
     }
@@ -1069,7 +1127,7 @@ mod tests {
             reads: vec![(1, 10, 20, K_REFRESH)],
             writes: vec![(1, 30, 40)],
             ..Summary::default()
-        }]);
+        }], true);
         assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));

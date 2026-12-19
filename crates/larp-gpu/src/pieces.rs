@@ -36,17 +36,16 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
-//!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
+//!   pieces' bytes rounded to chunks. Prefer holes in the fullest occupied
+//!   chunks so that lightly used ones can drain and unmap. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
-//!   256. Free space per large buffer: a first-fit list in 256-byte units.
+//!   256. Free space per large buffer: runs in 256-byte units.
 //! - **Bytes up.** At the making the system copy's bytes are read into
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
@@ -113,7 +112,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -129,25 +128,11 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-pub(crate) const CHUNK: u64 = 4 << 20;
-/// Chunks in a large buffer, and units in one chunk.
-const CHUNKS: usize = (LARGE / CHUNK) as usize;
-const CHUNK_UNITS: u32 = (CHUNK / UNIT) as u32;
-/// `u64` words in [`ChunkMask`] (`64` bits for `CHUNK = 4 MiB` over `LARGE = 256 MiB`).
-const MASK_WORDS: usize = CHUNKS.div_ceil(64);
-type ChunkMask = [u64; MASK_WORDS];
-/// Max zero-new-chunk candidates scored per sparse buffer in [`find_best_fit`].
-const ZERO_NEW_CANDIDATE_CAP: usize = 16;
-const _: () = {
-    assert!(LARGE.is_multiple_of(CHUNK));
-    assert!(CHUNK.is_multiple_of(UNIT));
-    assert!(CHUNKS > 0 && CHUNKS <= MASK_WORDS * 64);
-};
+/// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
+pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
+/// Shorter than the 500 ms sparse idle window under pressure.
+const RECENT_EMPTY_MS: u64 = 450;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -156,6 +141,60 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+fn parse_chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_size_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK_NORMAL })
+}
+
+/// Latch the chunk size and heap policy together. A size override does not
+/// change how many chunks a heap holds. Do not keep a pre-host default.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    let override_bytes = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+        let parsed = parse_chunk_override(&raw);
+        if parsed.is_none() {
+            tracing::warn!("LARP_GEOMETRY_CHUNK_MB expects 1, 2 or 4, using automatic sizing");
+        }
+        parsed
+    });
+    if crate::host::host().is_none() {
+        return (chunk_size_for(false, override_bytes), false);
+    }
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let size = chunk_size_for(tight, override_bytes);
+        tracing::info!(chunk_mb = size >> 20, tight, overridden = override_bytes.is_some(), "pieces: geometry sparse chunk size");
+        (size, tight)
+    })
+}
+
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
+
+fn fullest_first() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // AKURSE: on by default (packs pieces into the fullest mapped chunks so
+    // lightly used ones drain and unmap on 6 GB cards). Upstream VODKA ships
+    // it opt-in; LARP_GEOMETRY_FULLEST_FIRST=0/off/false/no turns it off.
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_GEOMETRY_FULLEST_FIRST").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -276,110 +315,78 @@ impl Piece {
     }
 }
 
-fn unit_chunks(first: u32, n: u32) -> (usize, usize) {
-    debug_assert!(n > 0);
-    ((first / CHUNK_UNITS) as usize, ((first + n - 1) / CHUNK_UNITS) as usize)
-}
-
-fn chunk_range_mask(first: usize, last: usize) -> ChunkMask {
-    debug_assert!(first <= last && last < CHUNKS);
-    let mut mask = [0u64; MASK_WORDS];
-    let w0 = first / 64;
-    let w1 = last / 64;
-    for (w, word) in mask.iter_mut().enumerate().take(w1 + 1).skip(w0) {
-        let lo = if w == w0 { first % 64 } else { 0 };
-        let hi = if w == w1 { last % 64 } else { 63 };
-        let width = hi - lo + 1;
-        *word = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
-    }
-    mask
-}
-
-fn mask_intersects(a: ChunkMask, b: ChunkMask) -> bool {
-    a.iter().zip(b).any(|(&x, y)| (x & y) != 0)
-}
-
-fn mask_count_cold(range: ChunkMask, active: ChunkMask) -> u32 {
-    range.iter().zip(active).map(|(&r, a)| (r & !a).count_ones()).sum()
-}
-
-/// Active (`users > 0`) sparse chunk refcounts, occupied unit counts and bitmask
-/// for a large buffer. Mirrors live + resting `sparse::Span` holds without
-/// touching `sparse`'s lock, so placement packs into the fullest pinned chunks
-/// and lets sparse chunks drain to zero instead of waking cold ones.
-struct ActiveChunks {
-    users: [u32; CHUNKS],
-    used_units: [u32; CHUNKS],
-    mask: ChunkMask,
-}
-
-impl ActiveChunks {
-    fn new() -> Self {
-        Self { users: [0; CHUNKS], used_units: [0; CHUNKS], mask: [0; MASK_WORDS] }
-    }
-
-    fn acquire(&mut self, first: u32, n: u32) {
-        debug_assert!(n > 0);
-        let end = first.checked_add(n).expect("chunk unit range overflow");
-        let (c0, c1) = unit_chunks(first, n);
-        debug_assert!(c1 < CHUNKS);
-        for c in c0..=c1 {
-            let c_start = (c as u32) * CHUNK_UNITS;
-            let c_end = c_start + CHUNK_UNITS;
-            let overlap = end.min(c_end) - first.max(c_start);
-            self.users[c] = self.users[c].checked_add(1).expect("chunk user count overflow");
-            self.used_units[c] = self.used_units[c].checked_add(overlap).expect("chunk used_units overflow");
-            debug_assert!(self.used_units[c] <= CHUNK_UNITS);
-            self.mask[c / 64] |= 1u64 << (c % 64);
-        }
-    }
-
-    fn release(&mut self, first: u32, n: u32) {
-        debug_assert!(n > 0);
-        let end = first.checked_add(n).expect("chunk unit range overflow");
-        let (c0, c1) = unit_chunks(first, n);
-        debug_assert!(c1 < CHUNKS);
-        for c in c0..=c1 {
-            let c_start = (c as u32) * CHUNK_UNITS;
-            let c_end = c_start + CHUNK_UNITS;
-            let overlap = end.min(c_end) - first.max(c_start);
-            let next_users = self.users[c].checked_sub(1);
-            debug_assert!(next_users.is_some(), "chunk {c} released with zero active users");
-            let next_users = next_users.unwrap_or(0);
-            self.users[c] = next_users;
-            let next_units = self.used_units[c].checked_sub(overlap);
-            debug_assert!(next_units.is_some(), "chunk {c} used_units underflow");
-            self.used_units[c] = next_units.unwrap_or(0);
-            if next_users == 0 {
-                debug_assert_eq!(self.used_units[c], 0, "chunk {c} empty with leftover used_units");
-                self.used_units[c] = 0;
-                self.mask[c / 64] &= !(1u64 << (c % 64));
-            }
-        }
-    }
-
-    fn min_used(&self, first: usize, last: usize) -> u32 {
-        debug_assert!(first <= last && last < CHUNKS);
-        self.used_units[first..=last].iter().copied().min().unwrap_or(0)
-    }
-
-    fn count(&self) -> u64 {
-        self.mask.iter().map(|w| u64::from(w.count_ones())).sum()
-    }
-}
-
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// Only large buffers are suballocated.
+    space: Option<Space>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
-    /// Present iff `sparse` is `Some`: active chunk refcounts and bitmask.
-    active: Option<ActiveChunks>,
+}
+
+/// Free runs and occupancy change together under STATE. Resting pieces still
+/// occupy their units until settlement. Placement never needs the sparse lock.
+struct Space {
+    free: BTreeMap<u32, u32>,
+    chunk_units: u32,
+    chunk_used: Vec<u32>,
+    chunk_emptied_ms: Vec<u64>,
+}
+
+impl Space {
+    fn new(chunk: u64) -> Self {
+        let count = (LARGE / chunk) as usize;
+        Self {
+            free: BTreeMap::from([(0, UNITS)]),
+            chunk_units: (chunk / UNIT) as u32,
+            chunk_used: vec![0; count],
+            chunk_emptied_ms: vec![0; count],
+        }
+    }
+
+    fn chunk_range(&self, c: usize) -> (u32, u32) {
+        let start = c as u32 * self.chunk_units;
+        (start, (start + self.chunk_units).min(UNITS))
+    }
+
+    fn chunk_cap(&self, c: usize) -> u32 {
+        let (start, end) = self.chunk_range(c);
+        end.saturating_sub(start)
+    }
+
+    fn take(&mut self, first: u32, n: u32) {
+        take_range(&mut self.free, first, n);
+        self.adjust_chunks(first, n, true, 0);
+    }
+
+    /// A rollback passes zero so it cannot advertise a failed mapping as recent.
+    fn release(&mut self, first: u32, n: u32, now_ms: u64) {
+        give(&mut self.free, first, n);
+        self.adjust_chunks(first, n, false, now_ms);
+    }
+
+    fn adjust_chunks(&mut self, first: u32, n: u32, add: bool, now_ms: u64) {
+        let end = first + n;
+        let mut at = first;
+        while at < end {
+            let c = (at / self.chunk_units) as usize;
+            let next = ((c as u32 + 1) * self.chunk_units).min(end);
+            let delta = next - at;
+            if add {
+                self.chunk_used[c] += delta;
+                self.chunk_emptied_ms[c] = 0;
+            } else {
+                self.chunk_used[c] -= delta;
+                if self.chunk_used[c] == 0 {
+                    self.chunk_emptied_ms[c] = now_ms;
+                }
+            }
+            at = next;
+        }
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -511,18 +518,8 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(b) = self.buffers.get_mut(&slot) {
-                        if let Some(free) = b.free.as_mut() {
-                            give(free, first, n);
-                        }
-                        if let (Some(active), Some(span)) = (b.active.as_mut(), span.as_ref()) {
-                            let _ = span;
-                            debug_assert_eq!(unit_chunks(first, n), {
-                                let (_, s0, s1) = span.chunks();
-                                (s0 as usize, s1 as usize)
-                            });
-                            active.release(first, n);
-                        }
+                    if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
+                        space.release(first, n, crate::host::now_ms().max(1));
                     }
                     if let Some(span) = span {
                         retired.spans.push(span);
@@ -577,10 +574,11 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
+        let chunk = chunk_size();
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -618,9 +616,8 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        let active = sparse.is_some().then(ActiveChunks::new);
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, active });
+        let space = large.then(|| Space::new(chunk));
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -641,40 +638,28 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let found = pick_fit(
-            self.buffers.iter().filter_map(|(&slot, b)| b.free.as_ref().map(|free| (slot, free, b.active.as_ref()))),
-            n,
-        );
+        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
+        let found = if fullest_first() {
+            pick_place(spaces, n, crate::host::now_ms())
+        } else {
+            spaces.find_map(|(slot, s)| {
+                let (&first, _) = s.free.iter().find(|&(_, &len)| len >= n)?;
+                Some((slot, first))
+            })
+        };
         let (slot, first) = match found {
-            Some((slot, run_start, pos)) => {
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                take_range(free, run_start, pos, n);
-                (slot, pos)
-            }
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
-            }
+            Some(found) => found,
+            None => (self.new_buffer(1, LARGE, true)?, 0),
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        let space = b.space.as_mut()?;
+        space.take(first, n);
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => {
-                    if let Some(active) = b.active.as_mut() {
-                        debug_assert_eq!(unit_chunks(first, n), {
-                            let (_, s0, s1) = span.chunks();
-                            (s0 as usize, s1 as usize)
-                        });
-                        active.acquire(first, n);
-                    }
-                    Some(span)
-                }
+                Some(span) => Some(span),
                 None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
+                    space.release(first, n, 0);
                     add(NO_BUFFER, 1);
                     return None;
                 }
@@ -704,7 +689,7 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
-        let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
     }
@@ -797,146 +782,146 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// Best `(new_chunks, fullness, run_start, pos)` for `n` units inside one sparse
-/// buffer, preferring positions that touch the fewest currently-inactive chunks.
-/// Among `new_chunks == 0` candidates (bounded by [`ZERO_NEW_CANDIDATE_CAP`]),
-/// prefers highest `min(used_units[c0..=c1])` so sparse chunks can drain to zero;
-/// breaks remaining ties by lowest `pos`.
-fn find_best_fit(free: &BTreeMap<u32, u32>, active: &ActiveChunks, n: u32) -> Option<(u32, u32, u32, u32)> {
-    if n == 0 || n > UNITS {
+/// Remove a possibly interior range, retaining both free remainders.
+fn take_range(free: &mut BTreeMap<u32, u32>, at: u32, n: u32) {
+    // First-fit takes the head of a run. Only an interior placement
+    // needs a predecessor search and leaves a prefix behind.
+    let end = if let Some(len) = free.remove(&at) {
+        at + len
+    } else {
+        let (&start, len) = free.range_mut(..at).next_back().expect("placement in a free run");
+        let end = start + *len;
+        *len = at - start;
+        end
+    };
+    debug_assert!(at + n <= end);
+    if at + n < end {
+        free.insert(at + n, end - (at + n));
+    }
+}
+
+fn first_fit_in_chunk(free: &BTreeMap<u32, u32>, (start, end): (u32, u32), n: u32) -> Option<u32> {
+    if end.saturating_sub(start) < n {
         return None;
     }
-    let min_cold = n.div_ceil(CHUNK_UNITS);
-    let mut best: Option<(u32, u32, u32, u32)> = None;
-    let mut zero_seen = 0usize;
-    for (&run_start, &run_len) in free {
-        if run_len < n {
+    if let Some((&a, &len)) = free.range(..start).next_back()
+        && a + len >= start + n
+    {
+        return Some(start);
+    }
+    free.range(start..=end - n).find_map(|(&a, &len)| (len >= n).then_some(a))
+}
+
+/// Search across all slots before falling back to the next tier. Keep the
+/// lowest slot and address on ties. Only take the winning range in room().
+fn pick_place<'a>(
+    spaces: impl Iterator<Item = (u32, &'a Space)> + Clone,
+    n: u32,
+    now_ms: u64,
+) -> Option<(u32, u32)> {
+    // 1. Pack the fullest occupied chunk with a contiguous fit.
+    let mut best: Option<(u32, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
             continue;
         }
-        let max_pos = run_start + run_len - n;
-        let start_chunk = run_start / CHUNK_UNITS;
-        let max_chunk = max_pos / CHUNK_UNITS;
-        let end_chunk = (run_start + run_len - 1) / CHUNK_UNITS;
-        let has_active = mask_intersects(active.mask, chunk_range_mask(start_chunk as usize, end_chunk as usize));
-        if !has_active {
-            if best.is_some_and(|(bn, ..)| bn <= min_cold) {
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used == 0 || best.is_some_and(|(score, ..)| used <= score) || s.chunk_cap(c) - used < n {
                 continue;
             }
-            let (c0, c1) = unit_chunks(run_start, n);
-            let new_at_start = (c1 - c0 + 1) as u32;
-            let (new_chunks, pos) = if new_at_start > min_cold && start_chunk < max_chunk {
-                (min_cold, (start_chunk + 1) * CHUNK_UNITS)
-            } else {
-                (new_at_start, run_start)
-            };
-            if best.is_none_or(|(bn, ..)| new_chunks < bn) {
-                best = Some((new_chunks, 0, run_start, pos));
+            if let Some(first) = first_fit_in_chunk(&s.free, s.chunk_range(c), n) {
+                best = Some((used, slot, first));
             }
+        }
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+
+    // 2. Straddle two occupied chunks, maximizing the less occupied side.
+    // A free run spanning more than one boundary has an empty middle
+    // chunk. With no intra-chunk fit, a qualifying run must straddle.
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
             continue;
         }
-        for c in start_chunk..=max_chunk {
-            let pos = (c * CHUNK_UNITS).max(run_start);
-            let (c0, c1) = unit_chunks(pos, n);
-            let new_chunks = mask_count_cold(chunk_range_mask(c0, c1), active.mask);
-            if new_chunks == 0 {
-                let fullness = active.min_used(c0, c1);
-                if best.is_none_or(|(bn, bf, ..)| bn > 0 || fullness > bf) {
-                    best = Some((0, fullness, run_start, pos));
-                }
-                zero_seen += 1;
-                if zero_seen >= ZERO_NEW_CANDIDATE_CAP || fullness >= CHUNK_UNITS - 1 {
-                    return best;
-                }
-            } else if best.is_none_or(|(bn, ..)| new_chunks < bn) {
-                best = Some((new_chunks, 0, run_start, pos));
+        for (&first, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let c = (first / s.chunk_units) as usize;
+            if (first + len - 1) / s.chunk_units != c as u32 + 1 {
+                continue;
+            }
+            let score = s.chunk_used[c].min(s.chunk_used[c + 1]);
+            if score > 0 && best.is_none_or(|(prev, ..)| score > prev) {
+                best = Some((score, slot, first));
             }
         }
     }
-    best
-}
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
 
-/// Chooses `(slot, run_start, pos)` across ascending `slot`s: picks the sparse
-/// buffer fit requiring the fewest new active chunks, breaking `new_chunks == 0`
-/// ties by highest `fullness` (`min(used_units[c0..=c1])`) and remaining ties by
-/// lowest `(slot, pos)`, falling back to first-fit on non-sparse buffers.
-fn pick_fit<'a>(
-    buffers: impl Iterator<Item = (u32, &'a BTreeMap<u32, u32>, Option<&'a ActiveChunks>)> + Clone,
-    n: u32,
-) -> Option<(u32, u32, u32)> {
-    let mut best_sparse: Option<(u32, u32, u32, u32, u32)> = None;
-    for (slot, free, active) in buffers.clone() {
-        let Some(active) = active else { continue };
-        let Some((new_chunks, fullness, run_start, pos)) = find_best_fit(free, active, n) else { continue };
-        let better = best_sparse.is_none_or(|(best_new, best_full, ..)| {
-            new_chunks < best_new || (new_chunks == 0 && best_new == 0 && fullness > best_full)
-        });
-        if better {
-            best_sparse = Some((new_chunks, fullness, slot, run_start, pos));
-            if new_chunks == 0 && fullness >= CHUNK_UNITS - 1 {
-                break;
-            }
-        }
-    }
-    if let Some((_, _, slot, run_start, pos)) = best_sparse {
-        return Some((slot, run_start, pos));
-    }
-    if n == 0 {
-        return None;
-    }
-    for (slot, free, active) in buffers {
-        if active.is_some() {
+    // 3. A wholly free chunk is one contiguous fit. Prefer the most
+    // recently emptied chunk while it is likely to still be mapped.
+    let mut empty: Option<(u64, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
             continue;
         }
-        if let Some((&run_start, _)) = free.iter().find(|&(_, &len)| len >= n) {
-            return Some((slot, run_start, run_start));
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used != 0 || s.chunk_cap(c) < n {
+                continue;
+            }
+            let at = s.chunk_emptied_ms[c];
+            let score = if now_ms.saturating_sub(at) <= RECENT_EMPTY_MS { at } else { 0 };
+            if empty.is_none_or(|(prev, ..)| score > prev) {
+                empty = Some((score, slot, s.chunk_range(c).0));
+            }
         }
     }
-    None
-}
+    if let Some((_, slot, first)) = empty {
+        return Some((slot, first));
+    }
 
-/// Removes `[pos, pos + n)` from the free run starting at `run_start`, keeping
-/// any prefix and suffix slices in `free`.
-fn take_range(free: &mut BTreeMap<u32, u32>, run_start: u32, pos: u32, n: u32) {
-    let Some(run_len) = free.remove(&run_start) else {
-        debug_assert!(false, "missing free run at {run_start}");
-        return;
-    };
-    let run_end = run_start + run_len;
-    debug_assert!(pos >= run_start && pos.checked_add(n).is_some_and(|end| end <= run_end));
-    let prefix = pos - run_start;
-    if prefix > 0 {
-        free.insert(run_start, prefix);
+    // 4. For a large or fragmented request minimize new chunks, then total
+    // chunks touched. Check the run start and the first aligned alternative.
+    let mut multi: Option<((usize, usize), u32, u32)> = None;
+    for (slot, s) in spaces {
+        for (&start, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let aligned = start.next_multiple_of(s.chunk_units);
+            let extra = (aligned > start && aligned + n <= start + len).then_some(aligned);
+            for first in std::iter::once(start).chain(extra) {
+                let a = (first / s.chunk_units) as usize;
+                let b = ((first + n - 1) / s.chunk_units) as usize;
+                let new = s.chunk_used[a..=b].iter().filter(|&&used| used == 0).count();
+                let score = (new, b - a + 1);
+                if multi.is_none_or(|(prev, ..)| score < prev) {
+                    multi = Some((score, slot, first));
+                }
+            }
+        }
     }
-    let suffix_start = pos + n;
-    if run_end > suffix_start {
-        free.insert(suffix_start, run_end - suffix_start);
-    }
-}
-
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+    multi.map(|(_, slot, first)| (slot, first))
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+    // Remove the right neighbour once, then extend the left one in place.
+    if let Some(right) = free.remove(&(first + n)) {
+        n += right;
+    }
+    if let Some((&left, width)) = free.range_mut(..first).next_back()
+        && left + *width == first
     {
-        free.remove(&a);
-        first = a;
-        n += len;
+        *width += n;
+    } else {
+        free.insert(first, n);
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1033,18 +1018,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         ) {
             debug_assert!(prev.span.is_none(), "live piece replaced without release at {address:#x}");
             live_bytes_sub(&LIVE_BYTES, prev.len);
-            if let (Some(b), Some(prev_span)) = (s.buffers.get_mut(&prev.slot), prev.span.as_ref())
-                && let Some(active) = b.active.as_mut()
-            {
-                let first = (prev.offset / UNIT) as u32;
-                let n = (prev.len / UNIT) as u32;
-                let _ = prev_span;
-                debug_assert_eq!(unit_chunks(first, n), {
-                    let (_, s0, s1) = prev_span.chunks();
-                    (s0 as usize, s1 as usize)
-                });
-                active.release(first, n);
-            }
         }
         live_bytes_add(&LIVE_BYTES, plen);
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -1441,10 +1414,7 @@ mod chunk_tests {
     use super::*;
 
     #[test]
-    fn chunk_is_four_mib_and_live_bytes_saturate() {
-        assert_eq!(CHUNK, 4 << 20);
-        assert_eq!(CHUNKS, 64);
-        assert_eq!(MASK_WORDS, 1);
+    fn live_bytes_saturate() {
         let counter = AtomicU64::new(0);
         live_bytes_sub(&counter, 512);
         assert_eq!(counter.load(Relaxed), 0);
@@ -1456,182 +1426,6 @@ mod chunk_tests {
     }
 
     #[test]
-    fn mapped_fit_prefers_active_chunk_and_preserves_mid_run_split() {
-        let mut free = BTreeMap::from([(0, 4 * CHUNK_UNITS)]);
-        let mut active = ActiveChunks::new();
-        active.acquire(2 * CHUNK_UNITS + 100, 16);
-
-        // Prefers active chunk 2 over cold low-offset chunks 0..2.
-        assert_eq!(find_best_fit(&free, &active, 10), Some((0, 16, 0, 2 * CHUNK_UNITS)));
-        take_range(&mut free, 0, 2 * CHUNK_UNITS, 10);
-        assert_eq!(
-            free,
-            BTreeMap::from([
-                (0, 2 * CHUNK_UNITS),
-                (2 * CHUNK_UNITS + 10, 2 * CHUNK_UNITS - 10),
-            ])
-        );
-        // Active refcounts and used_units track disjoint and multi-chunk spans and clear on release.
-        active.acquire(2 * CHUNK_UNITS, 10);
-        assert_eq!(active.users[2], 2);
-        assert_eq!(active.used_units[2], 26);
-        give(&mut free, 2 * CHUNK_UNITS, 10);
-        assert_eq!(free, BTreeMap::from([(0, 4 * CHUNK_UNITS)]));
-        active.release(2 * CHUNK_UNITS, 10);
-        assert_eq!(active.users[2], 1);
-        assert_eq!(active.used_units[2], 16);
-        assert_eq!(active.mask, chunk_range_mask(2, 2));
-        active.release(2 * CHUNK_UNITS + 100, 16);
-        assert_eq!(active.users[2], 0);
-        assert_eq!(active.used_units[2], 0);
-        assert_eq!(active.mask, [0; MASK_WORDS]);
-
-        active.acquire(CHUNK_UNITS, 2 * CHUNK_UNITS + 5);
-        active.acquire(3 * CHUNK_UNITS + 5, CHUNK_UNITS);
-        assert_eq!(active.mask, chunk_range_mask(1, 4));
-        assert_eq!(
-            (active.used_units[1], active.used_units[2], active.used_units[3], active.used_units[4]),
-            (CHUNK_UNITS, CHUNK_UNITS, CHUNK_UNITS, 5)
-        );
-        active.release(CHUNK_UNITS, 2 * CHUNK_UNITS + 5);
-        assert_eq!(active.users[1], 0);
-        assert_eq!(active.used_units[1], 0);
-        assert_eq!((active.users[2], active.users[3], active.users[4]), (0, 1, 1));
-        assert_eq!((active.used_units[2], active.used_units[3], active.used_units[4]), (0, CHUNK_UNITS - 5, 5));
-        assert_eq!(active.mask, chunk_range_mask(3, 4));
-        active.release(3 * CHUNK_UNITS + 5, CHUNK_UNITS);
-        assert_eq!(active.users, [0; CHUNKS]);
-        assert_eq!(active.used_units, [0; CHUNKS]);
-        assert_eq!(active.mask, [0; MASK_WORDS]);
-    }
-
-    #[test]
-    fn mapped_fit_minimizes_new_chunks_and_handles_boundary_chunks() {
-        // Multi-chunk piece prefers 1 cold + 1 active over 2 cold, breaking ties by lowest offset.
-        let free = BTreeMap::from([(0, 4 * CHUNK_UNITS)]);
-        let mut active = ActiveChunks::new();
-        active.acquire(2 * CHUNK_UNITS, 1);
-        assert_eq!(find_best_fit(&free, &active, 2 * CHUNK_UNITS), Some((1, 0, 0, CHUNK_UNITS)));
-        // When two adjacent chunks are active, a 2-chunk piece fits with zero new chunks.
-        active.acquire(CHUNK_UNITS, 2);
-        assert_eq!(find_best_fit(&free, &active, 2 * CHUNK_UNITS), Some((0, 1, 0, CHUNK_UNITS)));
-
-        // Cold run straddling a chunk boundary shifts to the chunk start to avoid waking 2 chunks.
-        let straddle = BTreeMap::from([(CHUNK_UNITS - 2, CHUNK_UNITS + 2)]);
-        let empty = ActiveChunks::new();
-        assert_eq!(find_best_fit(&straddle, &empty, 4), Some((1, 0, CHUNK_UNITS - 2, CHUNK_UNITS)));
-
-        // Last reachable chunk is `63` (its final `TAIL` = 1 MiB lies past `UNITS`).
-        let last_reachable = ((UNITS - 1) / CHUNK_UNITS) as usize;
-        assert_eq!(last_reachable, 63);
-        assert_eq!(chunk_range_mask(0, CHUNKS - 1), [u64::MAX; MASK_WORDS]);
-        assert_eq!(chunk_range_mask(CHUNKS - 1, CHUNKS - 1), [1u64 << 63]);
-        let full = BTreeMap::from([(0, UNITS)]);
-        let mut last_active = ActiveChunks::new();
-        last_active.acquire(last_reachable as u32 * CHUNK_UNITS, 8);
-        let reachable_in_last = UNITS - last_reachable as u32 * CHUNK_UNITS;
-        assert_eq!(
-            find_best_fit(&full, &last_active, reachable_in_last),
-            Some((0, 8, 0, last_reachable as u32 * CHUNK_UNITS))
-        );
-        // A piece larger than chunk `63`'s reachable prefix must not cross into `TAIL`.
-        assert_eq!(find_best_fit(&full, &last_active, reachable_in_last + 1), Some((1, 0, 0, 0)));
-        assert_eq!(find_best_fit(&full, &last_active, 0), None);
-        assert_eq!(find_best_fit(&full, &last_active, UNITS + 1), None);
-    }
-
-    #[test]
-    fn active_chunks_bit_boundaries() {
-        let mut active = ActiveChunks::new();
-        let bits = [0usize, 1, 31, 32, 62, 63];
-        for (i, &c) in bits.iter().enumerate() {
-            active.acquire(c as u32 * CHUNK_UNITS, 1);
-            assert_eq!(active.count(), (i + 1) as u64);
-            let mut expected_word = [0u64; MASK_WORDS];
-            expected_word[c / 64] = 1u64 << (c % 64);
-            assert!(mask_intersects(active.mask, expected_word));
-        }
-        assert_eq!(active.mask, [1 | (1 << 1) | (1 << 31) | (1 << 32) | (1 << 62) | (1 << 63)]);
-        // Full-word and boundary ranges must not overflow shifts.
-        assert_eq!(chunk_range_mask(0, 63), [u64::MAX]);
-        assert_eq!(chunk_range_mask(31, 32), [(1 << 31) | (1 << 32)]);
-        assert_eq!(chunk_range_mask(63, 63), [1 << 63]);
-        assert_eq!(mask_count_cold(chunk_range_mask(31, 32), active.mask), 0);
-        assert_eq!(mask_count_cold(chunk_range_mask(30, 33), active.mask), 2);
-        assert_eq!(mask_count_cold(chunk_range_mask(0, 63), active.mask), 64 - bits.len() as u32);
-
-        // Span crossing the 31/32 boundary acquires and releases cleanly alongside existing users.
-        active.acquire(32 * CHUNK_UNITS - 4, 8);
-        assert_eq!((active.users[31], active.users[32]), (2, 2));
-        assert_eq!((active.used_units[31], active.used_units[32]), (5, 5));
-        active.release(32 * CHUNK_UNITS - 4, 8);
-        assert_eq!((active.users[31], active.users[32]), (1, 1));
-        assert_eq!((active.used_units[31], active.used_units[32]), (1, 1));
-
-        for &c in &bits {
-            active.release(c as u32 * CHUNK_UNITS, 1);
-        }
-        assert_eq!(active.count(), 0);
-        assert_eq!(active.mask, [0; MASK_WORDS]);
-        assert_eq!(active.users, [0; CHUNKS]);
-        assert_eq!(active.used_units, [0; CHUNKS]);
-    }
-
-    #[test]
-    fn mapped_fit_and_pick_fit_prefer_fullest_active_chunk_with_cap() {
-        // Single-chunk tie-break picks highest used_units among `new_chunks == 0` chunks.
-        let mut active = ActiveChunks::new();
-        let mut free = BTreeMap::new();
-        for (c, used) in [(0u32, 10u32), (2, 3000), (4, 500)] {
-            active.acquire(c * CHUNK_UNITS, used);
-            free.insert(c * CHUNK_UNITS + used, CHUNK_UNITS - used);
-        }
-        assert_eq!(find_best_fit(&free, &active, 16), Some((0, 3000, 2 * CHUNK_UNITS + 3000, 2 * CHUNK_UNITS + 3000)));
-
-        // Equal fullness breaks ties by lowest `pos`.
-        active.acquire(6 * CHUNK_UNITS, 3000);
-        free.insert(6 * CHUNK_UNITS + 3000, CHUNK_UNITS - 3000);
-        assert_eq!(find_best_fit(&free, &active, 16), Some((0, 3000, 2 * CHUNK_UNITS + 3000, 2 * CHUNK_UNITS + 3000)));
-
-        // Multi-chunk `new_chunks == 0` compares `min(used_units[c0..=c1])`.
-        let mut multi_active = ActiveChunks::new();
-        multi_active.acquire(0, 3000);
-        multi_active.acquire(2 * CHUNK_UNITS - 100, 100);
-        multi_active.acquire(2 * CHUNK_UNITS, 2000);
-        multi_active.acquire(4 * CHUNK_UNITS - 1500, 1500);
-        let multi_free = BTreeMap::from([
-            (3000, (CHUNK_UNITS - 3000) + (CHUNK_UNITS - 100)),
-            (2 * CHUNK_UNITS + 2000, (CHUNK_UNITS - 2000) + (CHUNK_UNITS - 1500)),
-        ]);
-        assert_eq!(
-            find_best_fit(&multi_free, &multi_active, CHUNK_UNITS + 10),
-            Some((0, 1500, 2 * CHUNK_UNITS + 2000, 2 * CHUNK_UNITS + 2000))
-        );
-
-        // `pick_fit` also prefers a fuller zero-new-chunk fit in a later sparse slot.
-        let mut sparse_slot0 = ActiveChunks::new();
-        sparse_slot0.acquire(0, 50);
-        let free0 = BTreeMap::from([(50, CHUNK_UNITS - 50)]);
-        let mut dense_slot1 = ActiveChunks::new();
-        dense_slot1.acquire(0, 2500);
-        let free1 = BTreeMap::from([(2500, CHUNK_UNITS - 2500)]);
-        let bufs = [(0, &free0, Some(&sparse_slot0)), (1, &free1, Some(&dense_slot1))];
-        assert_eq!(pick_fit(bufs.into_iter(), 16), Some((1, 2500, 2500)));
-
-        // Bounded scan stops after `ZERO_NEW_CANDIDATE_CAP` zero-new-chunk hits.
-        let mut capped_active = ActiveChunks::new();
-        let mut capped_free = BTreeMap::new();
-        for c in 0..ZERO_NEW_CANDIDATE_CAP as u32 {
-            capped_active.acquire(c * CHUNK_UNITS, 100);
-            capped_free.insert(c * CHUNK_UNITS + 100, CHUNK_UNITS - 100);
-        }
-        let late = (ZERO_NEW_CANDIDATE_CAP as u32) + 4;
-        capped_active.acquire(late * CHUNK_UNITS, 3500);
-        capped_free.insert(late * CHUNK_UNITS + 3500, CHUNK_UNITS - 3500);
-        assert_eq!(find_best_fit(&capped_free, &capped_active, 16), Some((0, 100, 100, 100)));
-    }
-
-    #[test]
     fn simulate_ranges_measures_relative_to_base() {
         let base = 0x10_0000_0000 + (64 << 10);
         let ranges = [(base + 256, 512), (base + (1 << 20) + 256, 256)];
@@ -1640,24 +1434,6 @@ mod chunk_tests {
             simulate_ranges(ranges.into_iter(), base, steps),
             [512 << 10, 1 << 20, 2 << 20, 2 << 20]
         );
-    }
-
-    #[test]
-    fn pick_fit_prefers_active_later_slot_and_falls_back_to_non_sparse() {
-        let cold = BTreeMap::from([(0, UNITS)]);
-        let cold_active = ActiveChunks::new();
-        let hole = BTreeMap::from([(16, 32)]);
-        let mut hot_active = ActiveChunks::new();
-        hot_active.acquire(0, 16);
-        let sparse_bufs = [(0, &cold, Some(&cold_active)), (1, &hole, Some(&hot_active))];
-        assert_eq!(pick_fit(sparse_bufs.into_iter(), 16), Some((1, 16, 16)));
-        assert_eq!(pick_fit(sparse_bufs.into_iter(), 64), Some((0, 0, 0)));
-
-        let small_sparse = BTreeMap::from([(0, 8)]);
-        let whole_buf = BTreeMap::from([(128, 64)]);
-        let mixed = [(0, &small_sparse, Some(&cold_active)), (1, &whole_buf, None)];
-        assert_eq!(pick_fit(mixed.into_iter(), 32), Some((1, 128, 128)));
-        assert_eq!(pick_fit(mixed.into_iter(), 0), None);
     }
 }
 
@@ -1715,6 +1491,145 @@ pub(crate) fn released(system: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_size_for(tight, None), default);
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let chunk = chunk_size_for(tight, parse_chunk_override(raw));
+                assert_eq!(chunk, mib << 20);
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+                let space = Space::new(chunk);
+                let last = space.chunk_used.len() - 1;
+                assert_eq!(space.chunk_cap(last), ((chunk - TAIL) / UNIT) as u32);
+                assert_eq!(space.chunk_range(last).1, UNITS);
+            }
+            for invalid in ["", "0", "3", "8", "16", "-1", "2MB"] {
+                assert_eq!(parse_chunk_override(invalid), None);
+                assert_eq!(chunk_size_for(tight, parse_chunk_override(invalid)), default);
+            }
+        }
+    }
+
+    fn pick(s: &Space, n: u32, now_ms: u64) -> Option<u32> {
+        pick_place(std::iter::once((0, s)), n, now_ms).map(|(_, first)| first)
+    }
+
+    #[test]
+    fn fullest_chunk_first_packs_occupied_before_unmapped_and_drains_sparse_chunks() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let piece = u / 10;
+        s.take(0, piece);
+        s.take(2 * u, u - 2 * piece);
+        for expected in [3 * u - 2 * piece, 3 * u - piece] {
+            let first = pick(&s, piece, 100).unwrap();
+            assert_eq!(first, expected);
+            s.take(first, piece);
+        }
+        assert_eq!(pick(&s, piece, 100), Some(piece));
+        assert_eq!(&s.chunk_used[..3], &[piece, 0, u]);
+
+        // The last old piece can settle without a new piece pinning chunk 0.
+        s.release(0, piece, 100);
+        assert_eq!(s.chunk_used[0], 0);
+        s.release(3 * u - piece, piece, 200);
+        assert_eq!(pick(&s, piece, 1000), Some(3 * u - piece));
+    }
+
+    #[test]
+    fn fullest_fit_across_slots_can_start_inside_a_run_but_never_crosses_a_boundary() {
+        let mut low = Space::new(CHUNK_TIGHT);
+        let mut high = Space::new(CHUNK_TIGHT);
+        let u = low.chunk_units;
+        low.take(0, 1);
+        high.take(u + 32, u - 32);
+        assert_eq!(pick_place([(1, &low), (5, &high)].into_iter(), 32, 100), Some((5, u)));
+        assert_eq!(pick(&high, 33, 100), Some(0));
+        // Two separate holes are not one contiguous fit.
+        high.release(u + 64, 16, 100);
+        assert_eq!(pick(&high, 40, 100), Some(0));
+    }
+
+    #[test]
+    fn straddle_only_when_no_intra_chunk_fit_and_prefer_the_fuller_pair() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        s.take(0, u - 4);
+        s.take(u + 4, u - 4);
+        s.take(2 * u, u - 4);
+        s.take(3 * u + 4, u - 4);
+        s.release(8, 6, 10);
+        assert_eq!(pick(&s, 8, 100), Some(3 * u - 4));
+        s.release(32, 8, 10);
+        assert_eq!(pick(&s, 8, 100), Some(32));
+        assert_eq!(pick(&s, 9, 100), Some(4 * u));
+    }
+
+    #[test]
+    fn empty_chunk_prefers_recently_emptied_within_idle_window() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        for (c, at) in [(1, 900), (2, 1000)] {
+            s.take(c * u, 1);
+            s.release(c * u, 1, at);
+        }
+        assert_eq!(pick(&s, u, 1100), Some(2 * u));
+        assert_eq!(pick(&s, u, 1450), Some(2 * u));
+        assert_eq!(pick(&s, u, 1451), Some(0));
+        s.take(2 * u, 1);
+        assert_eq!(s.chunk_emptied_ms[2], 0);
+    }
+
+    #[test]
+    fn multi_chunk_piece_aligns_to_chunk_boundary_to_avoid_extra_chunk() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let start = 3 * u / 4;
+        let n = 5 * u / 4;
+        s.take(0, start);
+        s.take(start + 3 * u, UNITS - (start + 3 * u));
+        // 1.5 + 2.5 MiB ends exactly at 4 MiB and needs just one new chunk.
+        assert_eq!(pick(&s, n, 100), Some(start));
+        // One unit later would touch three chunks with the same two new maps.
+        s.take(start, 1);
+        assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn run_edges_and_bridges_preserve_free_units() {
+        let mut free = BTreeMap::from([(2, 8), (14, 4)]);
+        take_range(&mut free, 2, 3);
+        assert_eq!(free, BTreeMap::from([(5, 5), (14, 4)]));
+        take_range(&mut free, 14, 4);
+        take_range(&mut free, 8, 2);
+        assert_eq!(free, BTreeMap::from([(5, 3)]));
+        give(&mut free, 2, 3);
+        give(&mut free, 14, 4);
+        give(&mut free, 8, 6);
+        assert_eq!(free, BTreeMap::from([(2, 16)]));
+    }
+
+    #[test]
+    fn take_range_splits_middle_of_free_run_and_rollback_restores_chunk_used() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        s.take(32768, UNITS - 32768);
+        s.take(8192, 4096);
+        assert_eq!(s.free, BTreeMap::from([(0, 8192), (12288, 20480)]));
+        assert_eq!(s.chunk_used[1], 4096);
+        s.release(8192, 4096, 0);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+        assert_eq!(s.chunk_used[1], 0);
+        assert_eq!(s.chunk_emptied_ms[1], 0);
+
+        s.take(8191, 8194);
+        assert_eq!(&s.chunk_used[..3], &[1, 8192, 1]);
+        s.release(8191, 8194, 0);
+        assert_eq!(&s.chunk_used[..3], &[0; 3]);
+        assert_eq!(&s.chunk_emptied_ms[..3], &[0; 3]);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+    }
 
     pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
         s.pieces.insert(
@@ -2294,7 +2209,7 @@ pub(crate) fn maybe_log_census(every: bool, over_target: bool) {
     let backed_bytes = crate::hostmem::now().pools[crate::hostmem::Pool::Geometry as usize][crate::hostmem::Place::Card as usize];
     let base = RANGE[0].load(Relaxed);
     let Some((mapped_chunks, live_bytes, piece_count, resting, on_steps)) = state().as_ref().map(|s| {
-        let mapped_chunks: u64 = s.buffers.values().filter_map(|b| b.active.as_ref()).map(ActiveChunks::count).sum();
+        let mapped_chunks: u64 = s.buffers.values().filter_map(|b| b.space.as_ref()).map(|space| space.chunk_used.iter().filter(|&&used| used != 0).count() as u64).sum();
         let live_bytes: u64 = s.pieces.values().map(|p| p.len).sum();
         let on_steps = simulate_ranges(s.pieces.iter().map(|(&a, p)| (a, p.len)), base, CENSUS_STEPS);
         (mapped_chunks, live_bytes, s.pieces.len(), s.resting.len(), on_steps)
@@ -2305,7 +2220,7 @@ pub(crate) fn maybe_log_census(every: bool, over_target: bool) {
     tracing::info!(
         "pieces census: chunk_kib={} mapped_chunks={} live_mb={} backed_mb={} over_bytes={} over_mb={} \
          steps_mb=256k:{}/512k:{}/1m:{}/2m:{} pieces={} resting={}",
-        CHUNK >> 10,
+        chunk_size() >> 10,
         mapped_chunks,
         live_bytes >> 20,
         backed_bytes >> 20,
@@ -2333,8 +2248,8 @@ pub(crate) fn report(frames: f64) {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
-            s.buffers.values().filter(|b| b.free.is_some()).count(),
-            s.buffers.values().filter(|b| b.free.is_none()).count(),
+            s.buffers.values().filter(|b| b.space.is_some()).count(),
+            s.buffers.values().filter(|b| b.space.is_none()).count(),
             s.resting.len(),
         )
     });
@@ -2382,22 +2297,23 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
     let base = RANGE[0].load(Relaxed);
-    let on_steps: [u64; 4] = state()
+    let on_steps: [u64; STEPS.len()] = state()
         .as_ref()
-        .map_or([0; 4], |s| simulate_ranges(s.pieces.iter().map(|(&a, p)| (a, p.len)), base, STEPS));
+        .map_or([0; STEPS.len()], |s| simulate_ranges(s.pieces.iter().map(|(&a, p)| (a, p.len)), base, STEPS));
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -2407,6 +2323,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);

@@ -2,6 +2,21 @@
 
 All notable changes to **AKURSE** are documented in this file.
 
+## 1.2.0 — 2026-12-19
+
+Engine release merging upstream **VODKA `v0.8.1`** (`da4549a7`, including all `v0.8.0` runtime upgrades) with the AKURSE / AURA GTX 16-series and 6 GB VRAM stack.
+
+> **Upgrading from `v1.1.0`:** Keep your existing saves, settings, and shader cache. On NVIDIA GPUs, 99.25% of shader outputs stay unchanged so cached translations and driver PSO blobs remain warm; allow a brief first-launch pass for changed shaders and updated replacement shaders.
+
+### Upstream VODKA `v0.8.0` / `v0.8.1` runtime merge
+- Merged major CPU, streaming, and VRAM upgrades: parallelized subrender lighting and post-pass splits enabled by default, per-block descriptor RwLocks, batched promoted descriptor reads, AVX2 SafeCopy/Opus SILK, single-pass CPU mip-0 detiling, direct plain-file DirectStorage mip reads, per-slice mip completion masks, recycled `HostList` reset fast path, bounded 1,024-shard `texture_layout` cache, and warm startup pipeline worker scaling.
+- Integrated the redesigned translucent **F9** performance HUD and mouse-friendly **F10** settings overlay (with live opacity/position/size controls, VRAM advisor backed by `vram-model.json`, and real-vs-generated FPS readout).
+- Fixed NVIDIA Wave32 doubled/smeared reflections (`LARP_PINGPONG_EXCHANGE` default off), restored distant streetlamps as cube arrays, fixed sunlit black squares, underwater volumetric columns (`926c46bab3b86bd6`), Format 26 alias-pool artifacts, and Wave32 hair shadows, plus all 13 ray-query replacement shader hit guards and AMD RDNA plain-branch fixes.
+- Adopted Streamline Reflex flip-rebasing (`LARP_FLIP_REBASE`), opt-in `LARP_FRAME_CATCH_UP=1`, oversized indirect dispatch splitting, draw-record pool exhaustion fix, live DLSS/MFG/XeSS FG tracking in F10, and unified DRED crash diagnostics.
+
+### Preserved AKURSE / AURA GTX 16-series & 6 GB upgrades
+- Kept all AKURSE / AURA DXR 1.0 software ray-tracing paths, interior ambient lighting (`ambient_rdna1` + exterior sky-probe fill + opt-in `LARP_AMBIENT_V2`), adaptive/foveated VRS, opt-in async present queue, pressure-gated shadow L0 upload auto-demotion, frame-generation queue capping & idle present-set trimming, `LARP_COPY_ADMIT_RESERVE_MB`, and opt-in shader lowering passes cleanly rebased onto `v0.8.1`.
+
 ## 1.1.0 — 2026-12-17
 
 Engine release merging upstream **VODKA `v0.7.7`** (`6a4f304a`) with the AKURSE / AURA GTX 16-series and 6 GB VRAM upgrades.

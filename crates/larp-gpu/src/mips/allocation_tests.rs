@@ -147,6 +147,50 @@ fn unresolved_growth_holds_the_fifo_until_allocation_is_known() {
 }
 
 #[test]
+fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
+    for mut r in [texture_2d(), texture_array()] {
+        let mut store = Store::default();
+        let levels = levels_of(&r);
+        fresh(&mut r, (BASE.first, levels));
+        // The first publication can lack a mip or a whole array slice.
+        if r.changes[0].shape.as_ref().unwrap().layout().slices == 1 {
+            r.changes[0].done[0] &= !(1 << 5);
+        }
+        advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, _| {});
+        assert_eq!(r.shown.as_ref().unwrap().0, BASE.first);
+        assert!(!r.shown_whole && store.by_name.is_empty());
+
+        let delta = level_delta(&r, 1);
+        assert_eq!(delta, (1, BASE.first));
+        let recovery = fresh(&mut r, delta);
+        let shape = r.changes[0].shape.clone().unwrap();
+        let bytes = shape.layout().size as usize;
+        assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+        let new = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+        assert_eq!(new, (1, levels));
+        let slices = shape.layout().slices;
+        let mut pieces: Vec<_> = (new.0..new.1)
+            .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+            .collect();
+        let c = &mut r.changes[0];
+        c.done.clear();
+        // A full-size read alone is insufficient. While the last piece is
+        // missing, retained levels must still come from the old texture.
+        let last = pieces.pop().unwrap();
+        record_pieces(c, new, slices, pieces);
+        assert_eq!(c.new, delta);
+        assert_eq!(missing_pieces(&shape, new, &c.done), 1);
+        record_pieces(c, new, slices, vec![last]);
+        assert_eq!(c.new, new);
+        advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, ops| {
+            assert!(ops.is_empty());
+        });
+        assert!(r.shown_whole && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &recovery));
+        assert_eq!(store.by_name.len(), 1);
+    }
+}
+
+#[test]
 fn full_read_can_bridge_a_failed_growth_only_after_every_piece_lands() {
     let mut store = Store::default();
     let mut r = texture_2d();
@@ -386,6 +430,28 @@ fn completion_masks_count_each_requested_piece_once() {
     assert_eq!(missing_in_range(&done, (15, 16), 6), 0);
     assert_eq!(level_mask((15, u32::MAX)), 1 << 15);
     assert_eq!(level_mask((16, u32::MAX)), 0);
+}
+
+#[test]
+fn recovery_waits_for_every_slice_even_beyond_64() {
+    let mut r = texture_array();
+    const SLICES: u32 = 2048;
+    r.key[7] = (7 << 16) | SLICES;
+    fresh(&mut r, (0, 1));
+    let c = &mut r.changes[0];
+    c.done.clear();
+    let new = (0, 2);
+    record_pieces(c, new, SLICES, vec![(0, u32::MAX), (16, 0), (u32::MAX, 0)]);
+    assert!(c.done.is_empty());
+    let pieces = (0..SLICES).rev().flat_map(|s| [(0, s), (1, s), (0, s)]);
+    record_pieces(c, new, SLICES, pieces.filter(|&p| p != (1, 64)).collect());
+    assert_eq!(c.done.len(), SLICES as usize);
+    assert_eq!(c.new, (0, 1));
+    assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 1);
+    record_pieces(c, new, SLICES, vec![(1, 64)]);
+    assert_eq!(c.new, new);
+    assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 0);
+    assert_eq!(missing_in_range(&c.done, (0, u32::MAX), SLICES), (u32::MAX as usize - 2) * SLICES as usize);
 }
 
 #[test]
