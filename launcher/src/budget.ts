@@ -53,7 +53,12 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const mode = values.upscaler_mode ?? 'default'
   const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(launch.console)
     : mode === 'native' && !allowsNative(launch.console, launch.resolution, up, nvidia) ? 'quality' : mode
-  const fg = values.frame_generation === '2x' ? 45 : values.frame_generation === '3x' ? 60 : values.frame_generation === '4x' ? 75 : 0
+  const fg = values.frame_generation === '2x' ? 45
+    : values.frame_generation === '3x' ? 60
+      : values.frame_generation === '4x' ? 75
+        : values.frame_generation === '5x' ? 90
+          : values.frame_generation === '6x' ? 105
+            : 0
   const segments: Segment[] = []
   let estimate = 0
   function add(id: string, labelKey: string, cost: number, kind: Segment['kind']) {

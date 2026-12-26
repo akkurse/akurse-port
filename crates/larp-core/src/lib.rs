@@ -9,6 +9,7 @@ pub mod config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod shortcuts;
 pub mod switch;
 
 pub use config::Config;

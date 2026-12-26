@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const FAULT_RVA: usize = 0x3de5cea;
 const DISPATCH_RVA: usize = 0x3de5e47;
 const FAULT_CODE: [u8; 9] = [0x49, 0x8b, 0x3f, 0x48, 0x89, 0xf9, 0xc5, 0xf8, 0x77];
@@ -36,13 +36,25 @@ pub fn enable_parachute_guard(hash: &str, base: usize) -> bool {
     enabled
 }
 
+/// `LARP_PARACHUTE_GUARD`, on unless it is `0`/`off`: [`enable_parachute_guard`]
+/// for the mapped image, logged.
+pub fn parachute_guard_unless_off(hash: &str, base: usize) {
+    if !crate::crash::default_on(std::env::var("LARP_PARACHUTE_GUARD").ok().as_deref()) {
+        tracing::info!("parachute mission guard off (LARP_PARACHUTE_GUARD)");
+    } else if enable_parachute_guard(hash, base) {
+        tracing::info!("parachute mission guard on (LARP_PARACHUTE_GUARD=0 turns it off)");
+    } else if hash == TITLE_HASH {
+        tracing::warn!("parachute mission guard: not the code expected, left out");
+    }
+}
+
 fn matches_image(base: usize) -> bool {
     base != 0
         && base.checked_add(FAULT_RVA).and_then(read) == Some(FAULT_CODE)
         && base.checked_add(DISPATCH_RVA).and_then(read) == Some(DISPATCH_CODE)
 }
 
-fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     let mut copied = 0;
     // SAFETY: the OS checks the source range. The destination is a live N-byte array.
@@ -224,5 +236,15 @@ mod tests {
         assert_eq!(ctx.Rdi, (ARG_COUNT * SLOT_BYTES) as u64);
         assert_eq!(ctx.Rsi, pc as u64);
         assert_eq!(stack, [123, 0, SUBJECT, 1]);
+    }
+
+    #[test]
+    fn default_on_unless_explicitly_disabled() {
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(crate::crash::default_on(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
+            assert!(!crate::crash::default_on(off), "{off:?}");
+        }
     }
 }

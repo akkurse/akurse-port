@@ -1227,17 +1227,15 @@ pub struct Decoder {
     parsed_all_subframes: bool,
 }
 
-/// What the decoder needs from the stream format: the channel count and
-/// the sample rate, which sets the scale factor band layout.
-impl Decoder {
-    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
-        let channels = channels.clamp(1, 2);
-        let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
-        };
+/// The scale factor band layout of one sample rate (48, 44.1, 32 or 24 kHz).
+struct Bands {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
+impl Bands {
+    fn new(rate: usize) -> Bands {
         let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
         let mut num_sfb = [0usize; BLOCK_SIZES];
         for i in 0..BLOCK_SIZES {
@@ -1273,12 +1271,31 @@ impl Decoder {
                 }
             }
         }
+        Bands { num_sfb, sfb_offsets, sf_offsets }
+    }
+}
+
+/// What the decoder needs from the stream format: the channel count and
+/// the sample rate, which sets the scale factor band layout.
+impl Decoder {
+    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        let channels = channels.clamp(1, 2);
+        let rate = match sample_rate {
+            r if r > 44_100 => 0,
+            r if r > 32_000 => 1,
+            r if r > 24_000 => 2,
+            _ => 3,
+        };
+        // Band tables are computed once per supported rate rather than per voice decoder.
+        // Ported from VIctory Bogdy / PengVIn (patch a428b146a9, GPL-3.0-or-later).
+        static BANDS: OnceLock<[Bands; 4]> = OnceLock::new();
+        let bands = &BANDS.get_or_init(|| [48_000, 44_100, 32_000, 24_000].map(Bands::new))[rate];
         Decoder {
             kernels: Kernels::configured(),
             channels,
-            num_sfb,
-            sfb_offsets,
-            sf_offsets,
+            num_sfb: bands.num_sfb,
+            sfb_offsets: bands.sfb_offsets,
+            sf_offsets: bands.sf_offsets,
             ch: [Channel::new(), Channel::new()],
             scratch: [[0.0; FRAME_SAMPLES / 2]; 2],
             subframe_len: FRAME_SAMPLES,
@@ -2560,6 +2577,16 @@ mod tests {
         }
         assert_eq!(Decoder::new(0, 48_000).channels(), 1);
         assert_eq!(Decoder::new(6, 48_000).channels(), 2);
+    }
+
+    #[test]
+    fn band_tables_made_once_per_rate_match_the_rates_layout() {
+        for (asked, hz) in [(48_000, 48_000), (96_000, 48_000), (44_100, 44_100), (32_000, 32_000), (22_050, 24_000)] {
+            let (d, b) = (Decoder::new(2, asked), Bands::new(hz));
+            assert_eq!(d.num_sfb, b.num_sfb, "{asked} Hz");
+            assert_eq!(d.sfb_offsets, b.sfb_offsets, "{asked} Hz");
+            assert_eq!(d.sf_offsets, b.sf_offsets, "{asked} Hz");
+        }
     }
 
     /// The shortest frame there is: one 512-sample subframe per channel

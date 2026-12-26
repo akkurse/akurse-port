@@ -25,7 +25,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 /// The producer's call in its caller `0x140d1ab40`, and the producer.
-const CALL_SITE: usize = 0xd1_ab6a;
+pub const CALL_SITE: usize = 0xd1_ab6a;
 const PRODUCER: usize = 0xd1_b510;
 /// The title functions the PS5 block calls, as the Xbox build has them.
 const PLAYER_VEHICLE: usize = 0x4dd_7540;

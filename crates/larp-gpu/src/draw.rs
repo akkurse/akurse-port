@@ -8946,11 +8946,40 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if p.hair_resolve {
+            self.note_hair_tables();
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient_rdna1::on()
         {
             self.add_indirect_light(list, p, role);
         }
+    }
+
+    /// The bound pipeline writes hair into the G-buffer; record its colour
+    /// table textures so subsequent copies snapshot them at record time.
+    #[cold]
+    #[inline(never)]
+    fn note_hair_tables(&self) {
+        let (slot, places) = crate::hairtables::VIEWS_AT;
+        crate::hairtables::note(|| {
+            places.map(|dwords| {
+                let heap = match self.heaps[0] {
+                    0 => return None,
+                    h => crate::descriptor::heap(h as This),
+                };
+                let start = heap.start;
+                let end = heap.end();
+                let Root::Table(base) = self.roots_ref(true).get(slot)? else {
+                    return None;
+                };
+                let handle = base.checked_add(dwords.checked_mul(4)?)?;
+                if handle < start || handle.checked_add(32)? > end {
+                    return None;
+                }
+                crate::descriptor::view(handle)
+            })
+        });
     }
 
     fn add_indirect_light(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient_rdna1::Role) {
@@ -14648,6 +14677,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            if p.hair_resolve {
+                self.note_hair_tables();
+            }
             crate::pipeline::note_primary_gather_neutral_dispatch(p, "indirect");
             // Missed reflection rays run only through ExecuteIndirect: capped here so glossy
             // floors indoors do not reflect full outdoor sky without RT (AURA, from Larp-Fall).

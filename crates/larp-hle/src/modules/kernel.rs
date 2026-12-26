@@ -244,6 +244,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    larp_core::shortcuts::put_back_for_good();
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
@@ -274,6 +275,7 @@ pub fn save_pipelines_on_console_close() {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
+    larp_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: aborts");
     host::abort()
 }
@@ -281,12 +283,14 @@ pub extern "C" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
+    larp_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    larp_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
@@ -303,6 +307,7 @@ pub fn report_host_aborts() {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     extern "C" fn on_abort(_: i32) {
+        larp_core::shortcuts::put_back_for_good();
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {

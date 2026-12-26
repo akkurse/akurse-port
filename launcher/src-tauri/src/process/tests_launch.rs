@@ -749,3 +749,21 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
 }
+
+#[test]
+fn aura_vram_guard_sets_vram_zones_and_keeps_ui_1080p_unset() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    assert!(is_managed_larp_env("LARP_VRAM_ZONES"));
+
+    cfg.launch.aura_vram_guard = true;
+    let on = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(child_env(&on, "LARP_VRAM_ZONES"), Some(std::ffi::OsStr::new("1")));
+    assert_eq!(child_env(&on, "LARP_UI_1080P"), None);
+
+    cfg.launch.aura_vram_guard = false;
+    let off = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(child_env(&off, "LARP_VRAM_ZONES"), None);
+    assert_eq!(child_env(&off, "LARP_UI_1080P"), None);
+}

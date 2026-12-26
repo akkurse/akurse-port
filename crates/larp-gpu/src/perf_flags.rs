@@ -23,6 +23,16 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Like [`flag_on`], except unset/empty falls back to `auto`.
+pub(crate) fn flag_auto(value: Option<&std::ffi::OsStr>, auto: bool) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        None | Some("") => auto,
+        Some("0") => false,
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(_) => true,
+    }
+}
+
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
 /// next arena while the others wait for it, arenas made and not needed are
 /// kept as spares, and the next is made in the background while the current

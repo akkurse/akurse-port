@@ -2772,6 +2772,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// SLRU/2Q protection for recently dropped kept textures requested again soon.
+    again: crate::keptagain::Guard,
 }
 
 #[test]
@@ -2827,6 +2829,9 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if self.again.active() {
+                self.again.found((name.path, name.index, name.first), crate::keptagain::now_ms());
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2849,6 +2854,10 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
+        }
+        if self.again.active() {
+            let limit = crate::keptagain::limit(self.kept.len());
+            self.again.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), limit);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
@@ -2899,7 +2908,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = crate::vramzones::kept_limit(kept_limit(f.target(), kept_cap()));
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2945,6 +2954,22 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let active = self.again.active();
+        let now = if active { crate::keptagain::now_ms() } else { 0 };
+        let tries = self.kept.len();
+        for _ in 0..tries {
+            let (_, name) = self.kept.pop_first()?;
+            if active
+                && let Some(s) = self.by_name.get_mut(&name)
+                && self.again.pass_over((name.path, name.index, name.first), s.bytes, now)
+            {
+                self.tick += 1;
+                s.since = self.tick;
+                self.kept.insert(self.tick, name);
+                continue;
+            }
+            return self.drop_named(frame, name);
+        }
         let (_, name) = self.kept.pop_first()?;
         self.drop_named(frame, name)
     }
@@ -2955,6 +2980,11 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        if self.again.active() {
+            self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
+            self.again.hold_to(crate::keptagain::limit(self.kept.len()));
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+        }
         self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);

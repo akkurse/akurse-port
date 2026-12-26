@@ -1,5 +1,7 @@
-//! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `LARP_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! The decoded-result store keeps file-backed BCPack results across runs.
+//! Plain zlib disk caching is off by default to avoid multi-second freezes
+//! when the cap fills during driving; set `LARP_DSTORAGE_STORE_ZLIB=1` to
+//! enable large plain zlib caching.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -262,9 +264,17 @@ fn current_store() -> Option<&'static Store> {
     STORE.get()
 }
 
+fn parse_store_zlib_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
 fn store_zlib_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(force) = tests::FORCE_ZLIB.get() {
+        return force;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| parse_store_zlib_enabled(std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok().as_deref()))
 }
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
@@ -1146,6 +1156,7 @@ mod tests {
 
     thread_local! {
         pub(super) static LOCAL_STORE: std::cell::Cell<Option<&'static Store>> = const { std::cell::Cell::new(None) };
+        pub(super) static FORCE_ZLIB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
     struct TempDir(PathBuf);
@@ -1289,6 +1300,22 @@ mod tests {
             LOCAL_STORE.set(None);
             return;
         }
+        assert!(!parse_store_zlib_enabled(None));
+        assert!(!parse_store_zlib_enabled(Some("0")));
+        assert!(parse_store_zlib_enabled(Some("1")));
+        assert!(parse_store_zlib_enabled(Some(" 1 ")));
+        // Plain zlib caching defaults to off; opt in explicitly for the roundtrip test.
+        if std::env::var("LARP_DSTORAGE_STORE_ZLIB").is_err() {
+            assert!(wanted(&req, file).is_none());
+        }
+        FORCE_ZLIB.set(Some(true));
+        struct ResetForceZlib;
+        impl Drop for ResetForceZlib {
+            fn drop(&mut self) {
+                FORCE_ZLIB.set(None);
+            }
+        }
+        let _reset_zlib = ResetForceZlib;
         let key = wanted(&req, file).unwrap().key;
         let run = |mut req: Request| {
             let mut out = vec![0xa5; req.destination_size as usize];

@@ -196,6 +196,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    if message == wm::WM_ACTIVATEAPP {
+        larp_core::shortcuts::window_in_front(wparam != 0);
+    }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
@@ -328,6 +331,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    larp_core::shortcuts::put_back_for_good();
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

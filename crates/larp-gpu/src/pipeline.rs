@@ -1909,7 +1909,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 pub(crate) mod evidence;
 pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;

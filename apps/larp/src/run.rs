@@ -41,6 +41,12 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    // One-shot safe runtime overrides after a previous device removal/loss.
+    if execute
+        && let Some(said) = larp_gpu::safestart::begin(&cfg.cache_subdir("pipelines")?)
+    {
+        tracing::warn!("{said}");
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -261,6 +267,13 @@ pub fn run(
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
     larp_hle::modules::gameinput::install_dualsense_triggers();
+    struct ShortcutsGuard;
+    impl Drop for ShortcutsGuard {
+        fn drop(&mut self) {
+            larp_core::shortcuts::put_back_for_good();
+        }
+    }
+    let _shortcuts_guard = ShortcutsGuard;
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
@@ -275,13 +288,10 @@ pub fn run(
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
     larp_loader::report_crashes();
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled");
-        } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
-        }
-    }
+    larp_loader::parachute_guard_unless_off(&hash, image.base());
+    larp_loader::script_guard_unless_off(&hash, image.base());
+    // SAFETY: image is mapped and no title threads run yet.
+    unsafe { larp_loader::kind_lookup_guard_unless_off(&hash, image.base()) };
     // A take that finds the frame batch pool empty waits for a context
     // instead of stopping at the take's own int3.
     if larp_loader::enable_frame_batch_take(&hash, image.base()) {
@@ -312,11 +322,18 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: mapped title image of `size` bytes with this hash; no title thread runs yet.
+    unsafe { larp_hle::pengvin::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    crate::phase_queue::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
@@ -341,7 +358,11 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    if larp_hle::pengvin::scenequeue::active() {
+        tracing::info!("instance list guard: skipped because LARP_SCENE_QUEUE relocated the queue base");
+    } else {
+        crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());

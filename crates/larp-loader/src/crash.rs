@@ -103,6 +103,15 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 // Opening a path can allocate. Keep an append handle ready for SEH.
 static SEH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
+pub(crate) fn default_on(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -112,6 +121,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            larp_core::shortcuts::put_back_now();
             larp_core::logging::flush();
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
@@ -491,7 +501,8 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let fault = unsafe { &*(*info).ExceptionRecord };
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
-        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+        && (crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            || crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord }))
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -530,6 +541,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    larp_core::shortcuts::put_back_for_good();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }

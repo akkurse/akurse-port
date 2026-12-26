@@ -947,6 +947,8 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    /// True for `CS_ResolveToGBufferTiled` variants that reference hair colour tables.
+    pub(crate) hair_resolve: bool,
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1229,7 +1231,8 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        let hair_resolve = built.compute && shaders.iter().any(|s| crate::hairtables::resolves(&s.hash));
+        Some(HostPipeline { built, static_data_params, rtas_params, hair_resolve })
     }
 }
 

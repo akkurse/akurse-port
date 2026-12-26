@@ -2514,6 +2514,11 @@ fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> Stri
 fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'_>) -> ! {
     static DRED: DredGate = DredGate::new();
     if let (Some(host), Some(reason)) = (host, reason) {
+        if let Some(dir) = crate::pipeline::blobs::dir() {
+            // SAFETY: plain query on a live device; default to 0 if unavailable.
+            let code = unsafe { host.device.GetDeviceRemovedReason() }.err().map_or(0, |e| e.code().0 as u32);
+            crate::safestart::note_loss(dir, code);
+        }
         DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
             let text = removal_text(text, &data, &last_notes(runs), &reason);
             log_removal_context();
@@ -5568,17 +5573,15 @@ impl Recording {
 /// to zero-pad truncated promoted constant-offset root SRVs without touching
 /// `shadow.rs`.
 fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
-    static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            const LEN: u64 = 0x1_0000;
-            let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
-            name(&buffer, || "promoted root SRV zero-pad source".into());
-            // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
-            unsafe { std::ptr::write_bytes(data, 0, LEN as usize) };
-            Some(buffer)
-        })
-        .as_ref()
+    static ZEROS: crate::zeroretry::Kept<ID3D12Resource> = crate::zeroretry::Kept::new();
+    ZEROS.get(crate::frame::current(), crate::zeroretry::on(), || {
+        const LEN: u64 = 0x1_0000;
+        let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
+        name(&buffer, || "promoted root SRV zero-pad source".into());
+        // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
+        unsafe { std::ptr::write_bytes(data, 0, LEN as usize) };
+        Some(buffer)
+    })
 }
 
 // Lists share their scratch chunks: a list takes a chunk when it first

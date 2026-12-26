@@ -13,6 +13,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod phase_queue;
 mod pieces;
 mod rain;
 mod record_room;

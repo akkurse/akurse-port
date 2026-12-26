@@ -132,6 +132,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_COPY_SINGLE_DRAIN",
     "LARP_BUFOBJ_DIRTY",
     "LARP_DISABLE_D3D_BG_WORK",
+    "LARP_VRAM_ZONES",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -545,6 +546,7 @@ pub(super) fn build(
             .env("LARP_ALIAS_OWN", "")
             .env("LARP_SHADOW_DEMOTE_UPLOADED_L0", "1")
             .env("LARP_ALLOCATOR_RESETS", "0")
+            .env("LARP_VRAM_ZONES", "1")
             // Keep stock 3840x2160 UI plane: RAGE 9 pause menu and HUD are laid
             // out for 4K, so LARP_UI_1080P=1 scales them ~2x and clips edges
             // for only ~74 MB VRAM saved (plenty of headroom now).
@@ -555,7 +557,8 @@ pub(super) fn build(
             .env_remove("LARP_ALIAS_OWN")
             .env_remove("LARP_UI_1080P")
             .env_remove("LARP_SHADOW_DEMOTE_UPLOADED_L0")
-            .env_remove("LARP_ALLOCATOR_RESETS");
+            .env_remove("LARP_ALLOCATOR_RESETS")
+            .env_remove("LARP_VRAM_ZONES");
     }
     if launch.aura_low_overhead {
         child

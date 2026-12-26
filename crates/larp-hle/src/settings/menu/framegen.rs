@@ -99,7 +99,7 @@ fn in_session(live: &Live, c: Choice) -> Option<Backend> {
 fn generator(live: &Live, c: Choice) -> Report {
     let Some(backend) = c.saved else {
         if live.xess_presents() && c.run.is_some() {
-            let text = "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.";
+            let text = "XeSS stays on until you restart the game. Auto then picks DLSS, FSR or MVFG.";
             return Report::blocked("Restart required", "After a restart", text.into());
         }
         return if live.auto.is_none() { none(live) } else { loaded(live, c) };
@@ -153,6 +153,7 @@ fn limit(live: &Live, c: Choice) -> Report {
     }
     let why = match (backend, live.dlss_stack) {
         (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
+        (Backend::Mvfg, _) => format!("MVFG supports up to {most}x."),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
@@ -224,8 +225,17 @@ mod tests {
     const FOUR: Cap = Cap { most: 4, known: true };
 
     fn session(dlss: Result<Cap, Blocked>, fsr: Result<Cap, Blocked>, xess: Result<Cap, Blocked>) -> Live {
-        let generators = [dlss, fsr, xess];
-        let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter()
+        session_with_mvfg(dlss, fsr, xess, Err(Blocked::GameBuild))
+    }
+
+    fn session_with_mvfg(
+        dlss: Result<Cap, Blocked>,
+        fsr: Result<Cap, Blocked>,
+        xess: Result<Cap, Blocked>,
+        mvfg: Result<Cap, Blocked>,
+    ) -> Live {
+        let generators = [dlss, fsr, xess, mvfg];
+        let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr, Backend::Mvfg].into_iter()
             .find(|&b| generators[b as usize].is_ok());
         Live { generators, auto, upscaling: true, ..Live::default() }
     }
@@ -395,5 +405,16 @@ mod tests {
         assert_eq!(xess.applies, Some("After a restart"));
         assert!(!xess.notice.unwrap().contains("pick"));
         assert_eq!(multiplier(&live, pick(1, None)), Report::default());
+    }
+
+    #[test]
+    fn mvfg_supports_six_x_and_acts_as_auto_fallback() {
+        let six = Cap { most: 6, known: true };
+        let live = session_with_mvfg(Err(Blocked::RequiresNvidia), Err(Blocked::NotInstalled), Err(Blocked::Startup), Ok(six));
+        assert_eq!(auto_label(&live), "Auto (MVFG)");
+        assert_eq!(multiplier(&live, pick(6, Some(Backend::Mvfg))), Report::default());
+        let over = multiplier(&live, pick(7, Some(Backend::Mvfg)));
+        assert_eq!(over.tag.as_deref(), Some("6x maximum"));
+        assert!(over.notice.unwrap().contains("MVFG supports up to 6x."));
     }
 }

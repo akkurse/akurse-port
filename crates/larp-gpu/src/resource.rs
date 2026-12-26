@@ -3733,6 +3733,7 @@ impl Drop for Resource {
             forget_pending_twin_unmake(raw_self);
         }
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

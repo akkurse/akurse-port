@@ -311,19 +311,25 @@ impl Model {
         }
         // An imported DLSS preference resolves to Auto (FSR) at most 2x.
         let imported_dlss = !nvidia && s.frame_generator == "dlss";
-        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess");
-        if enabled
-            && let Some(i) = ["2x", "3x", "4x"]
-                .iter()
-                .position(|&mode| mode == s.frame_generation)
-        {
-            c.fg = self.fg[if imported_dlss { 0 } else { i }]
-                + extra
-                + if alternate {
-                    self.alternate_generator
-                } else {
-                    0
-                };
+        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess" | "mvfg");
+        if enabled {
+            let fg_base = match s.frame_generation.as_str() {
+                "2x" => Some(self.fg[0]),
+                "3x" => Some(self.fg[1]),
+                "4x" => Some(self.fg[2]),
+                "5x" => Some(self.fg[2] + (self.fg[2] - self.fg[1])),
+                "6x" => Some(self.fg[2] + 2 * (self.fg[2] - self.fg[1])),
+                _ => None,
+            };
+            if let Some(base) = fg_base {
+                c.fg = (if imported_dlss { self.fg[0] } else { base })
+                    + extra
+                    + if alternate {
+                        self.alternate_generator
+                    } else {
+                        0
+                    };
+            }
         }
         if nvidia && enabled && s.frame_warp == "on" && (c.fg == 0 || !alternate) {
             c.warp = if c.fg > 0 {

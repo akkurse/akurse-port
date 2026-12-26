@@ -2,6 +2,32 @@
 
 All notable changes to **AKURSE** are documented in this file.
 
+## 1.3.0 — 2026-12-26
+
+Zero-shader-rebuild runtime upgrade integrating open-source GPL-3.0 / GPL-3.0-or-later improvements from **VIctory Suspect `v2.3.0`**, **VIctory Bogdy Engine `3.1.1 Deluxe`**, **PengVIn `v0.3.2`**, and the **VODKA `v0.9.x`** DirectStorage cache default fix, while preserving the full AKURSE / AURA GTX 16-series and 6 GB VRAM stack.
+
+> **Upgrading from `v1.2.0`:** **0 shader rebuilds.** Every new `LARP_*` switch is registered in `RUNTIME_ONLY` (`crates/larp-gpu/src/pipeline/manifest.rs`), and the `v072_cache_compat` invariants (`disk_formats`, `translation_inputs`, `replacement_inputs`, `pipeline_keys`) remain unchanged. Keep your existing saves, settings, and shader cache.
+
+### Frame generation & pacing
+- **Built-in MVFG (`2×–6×`, any GPU):** Added vendor-free motion-vector frame generation (`crates/larp-gpu/src/mvfg.rs`, `mvfg.hlsl`, `frame_generator = mvfg`, ID `4` alongside `0 = Auto`, `1 = DLSS`, `2 = FSR`, `3 = XeSS`) with no vendor runtime required and multi-frame pacing (`5×`/`6×`) both with and without `LARP_PRESENT_QUEUE`.
+- **Adaptive FG pause (`LARP_FG_ADAPT=1`, opt-in):** Automatically pauses layer-presented frame generation (FSR/MVFG) when the base rate dips below `LARP_FG_ADAPT_MIN_BASE` (default `27` fps) or when the multiplied output rate passes display refresh / `LARP_FG_ADAPT_MAX_HZ` for `LARP_FG_ADAPT_HOLD_MS` (default `2500` ms), keeping context alive and resetting cleanly on resume.
+- **Launcher & overlay integration:** Added `MVFG` and `5×`/`6×` controls, VRAM budget entries (synced between Rust and TypeScript), F10 menu reporting, and updated all 13 non-English launcher locales.
+
+### VRAM safety, recovery & GPU fixes
+- **VRAM zones (`LARP_VRAM_ZONES=1`, enabled under `aura_vram_guard`):** Tightens streamed mip retention under active memory pressure while keeping stock 4K UI scaling (`LARP_UI_1080P` remains unset under `aura_vram_guard`).
+- **Safe restart after device loss (`LARP_SAFE_AFTER_LOSS`, default on):** Records DXGI device removal and starts the next session with conservative runtime queue/copy/VRS/DRED flags without altering `LARP_SOFT_RT*` or `LARP_RDNA1_AMBIENT*`.
+- **Small-VRAM helpers:** Ported `keptagain` (`LARP_KEPT_AGAIN`), `zeroretry` (`LARP_ZERO_RETRY`, auto-on `< 10 GiB`), and `hairtables` (`LARP_HAIR_TABLES`), with `hair_resolve` stored on `HostPipeline` outside the cache-pinned builder.
+
+### Stability, storage & CPU contention
+- **DirectStorage plain-ZLIB disk cache default off** (matching VODKA `v0.9.x`, opt-in via `1`).
+- **Transient save-commit lock retry** (`xgamesave.rs`, retries `PermissionDenied` / OS errors `5` and `32` for up to 1000 ms) and **cached XMA band tables** (`OnceLock<[Bands; 4]>` in `larp-formats`).
+- **Windows Sticky Keys guard** (`LARP_STICKY_KEYS_GUARD`, default on) restoring shortcut state across focus changes, normal exits, aborts, panics, and unhandled exceptions.
+- **Loader & title-code stability guards:** Default-on `kind_lookup`, `script_guard`, `parachute_guard`, `crashguard`, `joinwake` (`Queued`), `pengvin` (`jobcontexts`, `cullarea`, plus opt-in `atpool`/`constheap`/`scenequeue`/`jobworkers`/`spinfixes` with zero RVA overlap verified by `patched`), and `phase_queue` (`LARP_PHASE_QUEUE_WAIT` default on, `LARP_LIGHTING_FIRST` opt-in).
+
+### Verification notes
+- **Verified automatically:** Unit/integration tests across workspace crates, `v072_cache_compat` (`disk_formats`, `translation_inputs`, `replacement_inputs`, `pipeline_keys`), `mvfg::tests::all_passes_compile` (`cs_5_1`), `fgadapt`, `dlssfg`, `patched` overlap check, launcher `pnpm test` / `pnpm build`, Tauri Rust tests, packaging tests, and forbidden-title scan. Note: 3 pre-existing Python tests (`apps/larp/src/evidence.rs` ×2 and `crates/larp-gpu/src/pipeline/evidence.rs` ×1) fail because `scripts/evidence/` is absent from the repository.
+- **Requires live in-game verification:** Visual quality and pacing of MVFG `2×–6×` on hardware, `LARP_FG_ADAPT` live transitions, `LARP_VRAM_ZONES` / `keptagain` / `hairtables` behavior during long sessions, `LARP_SAFE_AFTER_LOSS` recovery after a real device removal, and title stability guards under heavy gameplay load.
+
 ## 1.2.0 — 2026-12-19
 
 Engine release merging upstream **VODKA `v0.8.1`** (`da4549a7`, including all `v0.8.0` runtime upgrades) with the AKURSE / AURA GTX 16-series and 6 GB VRAM stack.

@@ -31,6 +31,7 @@ const TITLE_CASE: Values = {
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
+  mvfg: 'MVFG',
   rcas: 'RCAS',
   cas: 'CAS',
   off: 'Off',
@@ -46,6 +47,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -133,14 +136,22 @@ function selectedRuntimes() {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
+  if (gen === 'mvfg') return segmentedTitleControls.frame_generation
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  if (!xessNonIntel && !fsrOnly2x) {
+    const reason = '5× and 6× require MVFG Frame Generation.'
+    return segmentedTitleControls.frame_generation.map(opt =>
+      opt.value === '5x' || opt.value === '6x' ? { ...opt, disabled: true, title: reason } : opt,
+    )
+  }
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
     : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
   return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+    opt.value === '3x' || opt.value === '4x' || opt.value === '5x' || opt.value === '6x'
+      ? { ...opt, disabled: true, title: reason }
+      : opt,
   )
 }
 
@@ -261,7 +272,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (key === 'neural_rendering_scale' && !enabled) return { disabled: true }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
-    return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
+    return { disabled: true, offHint: t('DLSS needs an RTX card. FSR and MVFG work on most GPUs (MVFG supports up to 6×).') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }

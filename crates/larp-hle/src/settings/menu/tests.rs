@@ -931,7 +931,7 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     std::fs::write(&s.path, "[picture]\nframe_generation = default\nframe_generator = default\n").unwrap();
     let two = Cap { most: 2, known: true };
     s.menu.frame_gen = Live {
-        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup)],
+        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup), Err(Blocked::GameBuild)],
         auto: Some(larp_gpu::dlssfg::Backend::Fsr),
         upscaling: true,
         ..Live::default()
@@ -993,12 +993,14 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     s.menu.frame_gen.running = Some((larp_gpu::dlssfg::Backend::Fsr, 2));
     select(&mut s, Tab::Graphics, rate);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "2x maximum", "Now"));
+    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("6x", "2x maximum", "Now"));
     assert_eq!(notice.unwrap(), "Active at 2x. FSR supports up to 2x.");
     let saved = std::fs::read_to_string(&s.path).unwrap();
-    assert!(saved.contains("frame_generation = 4x") && saved.contains("frame_generator = fsr"), "{saved}");
+    assert!(saved.contains("frame_generation = 6x") && saved.contains("frame_generator = fsr"), "{saved}");
 
     // Back on Auto, with the unlocker loaded at launch, 4x just works.
+    assert!(act(&mut s, Action::Fraction(0.6), now));
+    assert!(act(&mut s, Action::Release, now));
     select(&mut s, Tab::Graphics, kind);
     assert!(act(&mut s, Action::Reset, now));
     s.menu.frame_gen.generators[0] = Ok(Cap { most: 4, known: true });

@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The single-strength emitter's table entry and the emitter in it.
-const SLOT: usize = 0x619_4e18;
+pub const SLOT: usize = 0x619_4e18;
 const SINGLE: usize = 0x41c_5e30;
 /// The two-motor emitter and its object's table (as the Xbox emitter uses).
 const DUAL: usize = 0xc1_6170;

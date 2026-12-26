@@ -24,7 +24,9 @@
 - **Non-RT / GTX 16-series graphics & lighting** — lightweight software ray-tracing mode, interior ambient lighting with configurable probe-grid quality, exterior sky-probe fill, anti-blotch and shadow-flicker fixes, opt-in adaptive/foveated VRS, and neutral stub options for GPUs without hardware RT cores.
 - **6 GB VRAM stability** — proactive near-band texture thinning inside the VRAM margin, small-category retention (so characters keep detail when memory is tight), pressure-gated shadow L0 upload demotion, and slot-reusing 4 MiB copy slabs.
 - **CPU & frame-prep overhead reductions** — built on the upstream **VODKA `v0.8.1`** runtime with parallelized subrender lighting/post splits, asynchronous queue submission offload, opt-in async present queue, translucent **F9/F10** overlays, scoped and coalesced barriers, per-thread affine allocator pools, striped page-watch tracking, indexed pending promotion, persistent DirectStorage decode caching, and a D3D12 background-processing disable toggle on gameplay devices.
-- **Native HUD & menu scaling fix** — avoids forcing 1080p UI scaling under the 6 GB VRAM guard so menus and pause screens remain crisp and properly sized.
+- **Vendor-free 2×–6× MVFG & adaptive pacing** — built-in motion-vector frame generation (`MVFG`, no vendor runtime required) alongside DLSS, FSR, and XeSS, plus opt-in `LARP_FG_ADAPT=1` pause/resume by base rate and monitor refresh.
+- **CPU, storage & stability guards** — default-off DirectStorage plain-ZLIB disk cache, transient save-commit lock retry, cached XMA band tables, Windows Sticky Keys guard, safe restart after device loss (`LARP_SAFE_AFTER_LOSS`), and default-on loader/title-code stability guards (`crashguard`, `joinwake`, `jobcontexts`, `cullarea`, `phase_queue`).
+- **Native HUD & menu scaling fix** — avoids forcing 1080p UI scaling under the 6 GB VRAM guard (`LARP_VRAM_ZONES=1`, `LARP_UI_1080P` unset) so menus and pause screens remain crisp and properly sized.
 - **Isolated, SHA-256-verified updates** — checks only this repository's GitHub Releases (no external upstream mirror fallback) and verifies every download against `SHA256SUMS.txt` and matching launcher/runtime build stamps before installing.
 
 ## Requirements
@@ -55,7 +57,7 @@
    - Adjust presets on **Play** and optionally run **Prepare shaders** once before your first session.
    - Open **Settings → Game & Launcher → Launcher Language** to switch languages at any time.
 
-> **Upgrading from an existing install:** Your saves, settings, and shader cache live in your configured data/cache folders and stay untouched. Upgrading from `v1.1.0` (`v0.7.7`) keeps ~99% of NVIDIA shader translations and cached driver blobs warm; only changed shaders refresh briefly on first launch.
+> **Upgrading from an existing install:** Your saves, settings, and shader cache live in your configured data/cache folders and stay untouched. Upgrading from `v1.2.0` requires **0 shader rebuilds** — all new `v1.3.0` switches are runtime-only. Upgrading from `v1.1.0` (`v0.7.7`) keeps ~99% of NVIDIA shader translations and cached driver blobs warm.
 
 ## Build from source
 

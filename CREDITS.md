@@ -23,7 +23,10 @@
 - **vodka-fw**, by **tomk134** (GPL-3.0-or-later) — camera prediction and mirrored-margin concepts for Frame Warp (see `docs/frame-warp.md`).
 - **vodka-gtx1660**, by **susanya27** — GTX 1660 inline recording buffer sizing inspiration.
 - **Clancy**, by **ka1qux** — shared shader translation manifest framework and BLAS compaction (via VODKA `v0.7.7+`).
-- **larp-more-better** (`EmanuelErnesto`) and **PengVIn** (`joshdude`) — direct mip reads and sharded texture-layout caching (via VODKA `v0.8.0+`, GPL-3.0-or-later).
+- **larp-more-better** (`EmanuelErnesto`) and **PengVIn** (`joshdude`, `v0.3.2`) — direct mip reads, sharded texture-layout caching, XMA band caching, and title-code guards (`atpool`, `constheap`, `scenequeue`, `jobcontexts`, `cullarea`, `jobworkers`, `spinfixes`) (GPL-3.0-or-later).
+- **VIctory Suspect** (`DKSus17/Suspect`, `v2.3.0`) and contributors (including **Coroq**, **Polka**, and **ps5-mvfg** `native/m3b3/mvfg.comp`) — built-in motion-vector frame generation (`mvfg`), Sticky Keys guard, loader guards (`kind_lookup`, `script_guard`), `hairtables`, `keptagain`, `vramzones`, `zeroretry`, and `safestart` (GPL-3.0).
+- **VIctory Bogdy Engine** (`3.1.1 Deluxe`) and contributors (including **LinkoArts** / **Clancy**) — `crashguard`, `joinwake`, `patched` overlap checker, `phase_queue`, and adaptive frame generation (`fgadapt`) (GPL-3.0-or-later).
+- **VODKA `v0.9.x`** changelog/behavior reference — DirectStorage plain-ZLIB persistent cache default-off fix (no proprietary/binary files copied).
 - Individual upstream contributors credited in VODKA / AURA history: **KevinVenancio**, **oVolkra**, **wh0am-i**, **borxR**, **YCX81**, **CreativeNa**, **VGLALALA**, **geektechniquestudios**, **rinsrevenge**, **pLexiiCoGrapher**, **KurepaBoss**, **awages2017**, **brutalizer69**, **fantastic-candy**, **hodenbaer**, **PappyVanPoodle**, and everyone who filed bug reports, traces, and patches.
 
 ## Optional on-demand runtimes (not bundled)

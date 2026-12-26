@@ -1304,6 +1304,8 @@ pub struct Hooks {
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
     pub audio_mix_unlock: Option<Load>,
+    /// The title's ring of parallel render-phase jobs (`apps/larp/src/phase_queue.rs`).
+    pub phase_jobs: Option<PhaseJobs>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
@@ -1340,6 +1342,30 @@ pub struct LodScale {
     pub scale: usize,
     /// Offset in the image of the distance made of it (a f32).
     pub metres: usize,
+}
+
+/// The title's ring of 128 parallel render-phase jobs that recording threads
+/// consume. Offsets from Jarvis-69/vodka-rdna2-21x9 (Edynu, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseJobs {
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    pub ring: usize,
+    pub taken: usize,
+    pub queued: usize,
+    pub pushed: usize,
+    pub id: usize,
+    pub spare_chunks: usize,
+    pub full_checks: &'static [QueueFullCheck],
+}
+
+/// One push-site check inside [`PhaseJobs::full_checks`].
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFullCheck {
+    pub rva: usize,
+    pub old: &'static [u8],
+    pub lock_in_rdi: bool,
+    pub slot_in_r14: bool,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2088,6 +2114,39 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x526_7747,
         old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
         new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
+    }),
+    phase_jobs: Some(PhaseJobs {
+        lock_fn: 0x4E9_B640,
+        unlock_fn: 0x4E9_B630,
+        ring: 0x9C3_BA30,
+        taken: 0x9C3_BE4C,
+        queued: 0x9C3_BE50,
+        pushed: 0x9C3_BE48,
+        id: 8,
+        spare_chunks: 0x9C3_D7EC,
+        full_checks: &[
+            // `frame_run_render_phases`, a barrier's nulls (one a thread).
+            QueueFullCheck {
+                rva: 0x43C_3B46,
+                old: &[0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: false,
+            },
+            // `frame_run_render_phases`, a parallel phase's job.
+            QueueFullCheck {
+                rva: 0x43C_3C7C,
+                old: &[0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00],
+                lock_in_rdi: false,
+                slot_in_r14: true,
+            },
+            // The recording threads' shutdown, a null a thread.
+            QueueFullCheck {
+                rva: 0x43C_3155,
+                old: &[0x8B, 0x05, 0xF5, 0x8C, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00],
+                lock_in_rdi: true,
+                slot_in_r14: false,
+            },
+        ],
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.

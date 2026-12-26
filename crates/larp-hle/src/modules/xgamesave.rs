@@ -222,6 +222,46 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Transient lock codes Windows returns when antivirus or backup tools briefly hold a file.
+const TRANSIENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+const TRANSIENT_LOCK_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn is_transient_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_io_with(
+        TRANSIENT_LOCK_TIMEOUT,
+        TRANSIENT_LOCK_STEP,
+        std::thread::sleep,
+        &mut op,
+    )
+}
+
+fn retry_io_with<T>(
+    timeout: std::time::Duration,
+    step: std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_lock_error(&err) => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(err);
+                }
+                sleep(step.min(timeout - elapsed));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -232,7 +272,7 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        retry_io(|| std::fs::remove_dir_all(&staged))?;
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -252,7 +292,8 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let dest = dir.join(format!("v{number}"));
+    retry_io(|| std::fs::rename(&staged, &dest))?;
     Ok(())
 }
 
@@ -1716,4 +1757,54 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         assert!(dir.join("v1").is_dir());
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn retry_io_retries_transient_locks_skips_not_found_and_times_out() {
+    let mut attempts = 0usize;
+    let value = retry_io_with(
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(1),
+        |_| {},
+        || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else if attempts == 2 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(42)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(attempts, 3);
+
+    let mut nf_attempts = 0usize;
+    let nf = retry_io_with(
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(1),
+        |_| {},
+        || -> std::io::Result<()> {
+            nf_attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        },
+    );
+    assert_eq!(nf.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(nf_attempts, 1);
+
+    let mut timeout_attempts = 0usize;
+    let timed_out = retry_io_with(
+        std::time::Duration::from_millis(25),
+        std::time::Duration::from_millis(5),
+        std::thread::sleep,
+        || -> std::io::Result<()> {
+            timeout_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        },
+    );
+    assert_eq!(timed_out.unwrap_err().raw_os_error(), Some(5));
+    assert!(timeout_attempts >= 2);
 }
